@@ -1,8 +1,13 @@
+import org.gradle.api.tasks.bundling.Zip
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+
+val espeakDataOutput = layout.buildDirectory.dir("generated/espeak-ng-data")
+val espeakAssetsOutput = layout.buildDirectory.dir("generated/espeak-assets")
 
 android {
     namespace = "id.suarakita.personaltts"
@@ -14,9 +19,26 @@ android {
         targetSdk = 35
         versionCode = 7
         versionName = "0.5.0"
+
+        ndk { abiFilters += "arm64-v8a" }
+        externalNativeBuild {
+            cmake {
+                arguments += listOf("-DESPEAK_DATA_OUTPUT=${espeakDataOutput.get().asFile.absolutePath}")
+                targets += listOf("suara_espeak")
+            }
+        }
     }
 
     buildFeatures { compose = true }
+
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
+
+    sourceSets.getByName("main").assets.srcDir(espeakAssetsOutput)
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -36,4 +58,24 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
+}
+
+
+// Build eSpeak NG's offline data with the host compiler during the Android build,
+// then package it as an app asset. Runtime never downloads voice data.
+val packageEspeakNgData = tasks.register<Zip>("packageEspeakNgData") {
+    dependsOn("externalNativeBuildDebug")
+    from(espeakDataOutput) { into("espeak-ng-data") }
+    from("src/main/cpp/third_party/espeak-ng/COPYING") {
+        into("licenses")
+        rename { "eSpeak-NG-GPL-3.0.txt" }
+    }
+    archiveFileName.set("espeak-ng-data.zip")
+    destinationDirectory.set(espeakAssetsOutput)
+}
+
+tasks.configureEach {
+    if (name == "mapDebugSourceSetPaths") {
+        dependsOn(packageEspeakNgData)
+    }
 }
