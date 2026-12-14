@@ -116,9 +116,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var status by mutableStateOf("Menyiapkan mesin suara sistem…")
     private val voices = mutableStateListOf<Voice>()
     private var selectedVoice by mutableStateOf<Voice?>(null)
-    private var modelStatus by mutableStateOf("Belum ada model ArboTTS yang diimpor.")
-    private var modelDetails by mutableStateOf("")
-    private var modelFileName by mutableStateOf("")
+    private var omarModelStatus by mutableStateOf("Belum dipasang. Impor file ONNX Omar.")
+    private var ninaModelStatus by mutableStateOf("Belum dipasang. Impor file ONNX Nina.")
 
     private val personalVoices = mutableStateListOf<VoiceProfile>()
     private val samplePreparationStatus = mutableStateMapOf<String, String>()
@@ -133,6 +132,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         refreshPersonalVoices()
+        refreshArboModels()
         tts = TextToSpeech(this, this)
 
         setContent {
@@ -178,10 +178,9 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             tts?.stop()
                             status = "Pemutaran dihentikan."
                         },
-                        modelStatus = modelStatus,
-                        modelDetails = modelDetails,
-                        modelFileName = modelFileName,
-                        onImportModel = { uri -> importAndInspectModel(uri) },
+                        omarModelStatus = omarModelStatus,
+                        ninaModelStatus = ninaModelStatus,
+                        onImportArboModel = { uri, persona -> importArboModel(uri, persona) },
                         personalVoices = personalVoices.toList(),
                         isRecording = isRecording,
                         recordingMessage = recordingMessage,
@@ -361,43 +360,26 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         }.start()
     }
 
-    private fun importAndInspectModel(uri: Uri) {
-        modelStatus = "Menyalin dan memeriksa model ONNX…"
-        modelDetails = ""
+    private fun refreshArboModels() {
+        omarModelStatus = ArboModelManager.status(this, ArboModelManager.Persona.OMAR)
+        ninaModelStatus = ArboModelManager.status(this, ArboModelManager.Persona.NINA)
+    }
+
+    private fun importArboModel(uri: Uri, personaName: String) {
+        val persona = when (personaName.lowercase(Locale.ROOT)) {
+            "omar" -> ArboModelManager.Persona.OMAR
+            "nina" -> ArboModelManager.Persona.NINA
+            else -> return
+        }
+        if (persona == ArboModelManager.Persona.OMAR) omarModelStatus = "Menyalin dan memvalidasi model Omar…"
+        else ninaModelStatus = "Menyalin dan memvalidasi model Nina…"
         Thread {
-            try {
-                val modelDir = File(filesDir, "models").apply { mkdirs() }
-                val displayName = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-                    if (cursor.moveToFirst()) cursor.getString(0) else null
-                } ?: "model.onnx"
-                require(displayName.endsWith(".onnx", ignoreCase = true)) {
-                    "File yang dipilih bernama '$displayName', bukan file .onnx. Pilih file model utama berekstensi .onnx."
+            val result = runCatching { ArboModelManager.install(this, persona, uri) }
+            runOnUiThread {
+                val message = result.getOrElse { error ->
+                    "Gagal memasang ${persona.displayName}: ${error.message ?: error.javaClass.simpleName}"
                 }
-                val safeFileName = displayName.replace(Regex("[^A-Za-z0-9._-]"), "_").take(100)
-                val destination = File(modelDir, safeFileName)
-                contentResolver.openInputStream(uri).use { input ->
-                    requireNotNull(input) { "File tidak dapat dibaca dari penyimpanan." }
-                    FileOutputStream(destination).use { output -> input.copyTo(output) }
-                }
-                require(destination.length() > 1024) { "File ONNX terlalu kecil (${destination.length()} byte). File mungkin tidak lengkap." }
-                val environment = OrtEnvironment.getEnvironment()
-                val options = OrtSession.SessionOptions()
-                val session = try { environment.createSession(destination.absolutePath, options) } finally { options.close() }
-                val inputNames = session.inputNames.joinToString(", ")
-                val outputNames = session.outputNames.joinToString(", ")
-                session.close()
-                runOnUiThread {
-                    modelFileName = destination.name
-                    modelStatus = "Model ONNX berhasil dibuka oleh ONNX Runtime Android."
-                    modelDetails = "Input: $inputNames\nOutput: $outputNames\nUkuran: ${destination.length() / 1024 / 1024} MB"
-                }
-            } catch (error: Exception) {
-                runOnUiThread {
-                    modelStatus = "Pemeriksaan model gagal."
-                    val causes = generateSequence(error as Throwable?) { it.cause }
-                        .joinToString("\n") { "${it.javaClass.simpleName}: ${it.message ?: "tanpa detail"}" }
-                    modelDetails = "Detail diagnostik:\n$causes\n\nCatatan: file .onnx saja belum tentu cukup. Model dapat memerlukan file konfigurasi/vocabulary pendamping, operator khusus, atau bentuk input yang sesuai. Pemeriksaan ini belum menjalankan sintesis."
-                }
+                if (persona == ArboModelManager.Persona.OMAR) omarModelStatus = message else ninaModelStatus = message
             }
         }.start()
     }
@@ -423,10 +405,9 @@ private fun PersonalTtsScreen(
     onVoiceSelected: (Voice) -> Unit,
     onSpeak: (String, Float, Float) -> Unit,
     onStop: () -> Unit,
-    modelStatus: String,
-    modelDetails: String,
-    modelFileName: String,
-    onImportModel: (Uri) -> Unit,
+    omarModelStatus: String,
+    ninaModelStatus: String,
+    onImportArboModel: (Uri, String) -> Unit,
     personalVoices: List<VoiceProfile>,
     isRecording: Boolean,
     recordingMessage: String,
@@ -447,7 +428,8 @@ private fun PersonalTtsScreen(
     var showVoiceOptions by remember { mutableStateOf(false) }
     var profileName by remember { mutableStateOf("Suara Saya") }
     val context = LocalContext.current
-    val modelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) onImportModel(uri) }
+    val omarModelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) onImportArboModel(uri, "omar") }
+    val ninaModelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) onImportArboModel(uri, "nina") }
     val microphonePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) onStartRecording(profileName)
     }
@@ -541,16 +523,26 @@ private fun PersonalTtsScreen(
         }
 
         Divider()
-        Text("Lab ArboTTS · ONNX", style = MaterialTheme.typography.titleLarge)
+        Text("Suara bawaan ArboTTS", style = MaterialTheme.typography.titleLarge)
+        Text("Pasang model Omar dan Nina secara terpisah. Konfigurasi fonem yang cocok sudah disertakan di aplikasi; kamu hanya perlu memilih file ONNX masing-masing.", style = MaterialTheme.typography.bodyMedium)
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Pemeriksaan model lokal", style = MaterialTheme.typography.titleMedium)
-                Text("Pilih file utama berekstensi .onnx. Pemeriksaan hanya menguji apakah ONNX Runtime Android dapat membuka graph; ini belum membuktikan model siap menghasilkan suara. Beberapa model memerlukan file konfigurasi dan vocabulary pendamping.")
-                Button(onClick = { modelPicker.launch(arrayOf("*/*")) }) { Text("Pilih file model ONNX") }
-                Text(modelStatus, style = MaterialTheme.typography.bodyMedium)
-                if (modelFileName.isNotBlank()) Text("File: $modelFileName", style = MaterialTheme.typography.bodySmall)
-                if (modelDetails.isNotBlank()) Text(modelDetails, style = MaterialTheme.typography.bodySmall)
-                Text("Catatan: tahap ini baru memvalidasi pembukaan model. Sintesis ArboTTS dan voice cloning belum aktif. WAV yang disiapkan di atas belum otomatis menjadi suara sintetis.", style = MaterialTheme.typography.bodySmall)
+                Text("Omar · suara pria", style = MaterialTheme.typography.titleMedium)
+                Text(omarModelStatus, style = MaterialTheme.typography.bodySmall)
+                Button(onClick = { omarModelPicker.launch(arrayOf("application/octet-stream", "application/onnx", "*/*")) }) { Text("Pasang model Omar (.onnx)") }
+            }
+        }
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Nina · suara wanita", style = MaterialTheme.typography.titleMedium)
+                Text(ninaModelStatus, style = MaterialTheme.typography.bodySmall)
+                Button(onClick = { ninaModelPicker.launch(arrayOf("application/octet-stream", "application/onnx", "*/*")) }) { Text("Pasang model Nina (.onnx)") }
+            }
+        }
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text("Status integrasi", style = MaterialTheme.typography.titleSmall)
+                Text("Tahap ini menyimpan model ke ruang privat aplikasi, memasangkan konfigurasi fonem yang benar, dan memvalidasi input/output graph ONNX. Tombol untuk menghasilkan audio Omar/Nina akan diaktifkan setelah frontend fonem Indonesia offline terintegrasi.", style = MaterialTheme.typography.bodySmall)
             }
         }
         Text("Pemeriksaan kesiapan sampel", style = MaterialTheme.typography.titleLarge)
@@ -571,6 +563,6 @@ private fun PersonalTtsScreen(
                 Text("5. Integrasi model voice cloning offline untuk Suara Pribadi")
             }
         }
-        Text("Versi 0.4.2 mendukung impor WAV sebagai alternatif rekaman mikrofon. Persiapan sampel dan pemeriksaan kualitas berjalan lokal; voice cloning belum diaktifkan.", style = MaterialTheme.typography.bodySmall)
+        Text("Versi 0.5.0 menambahkan pemasangan model Omar/Nina dengan konfigurasi fonem yang cocok. Sintesis neural dan voice cloning masih dalam tahap integrasi.", style = MaterialTheme.typography.bodySmall)
     }
 }
