@@ -37,6 +37,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -64,6 +65,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var modelFileName by mutableStateOf("")
 
     private val personalVoices = mutableStateListOf<VoiceProfile>()
+    private val samplePreparationStatus = mutableStateMapOf<String, String>()
+    private var preparingSample by mutableStateOf<String?>(null)
     private var isRecording by mutableStateOf(false)
     private var recordingMessage by mutableStateOf("Rekaman disimpan hanya di perangkat ini.")
     private var recorder: MediaRecorder? = null
@@ -112,7 +115,10 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                         onStopRecording = { name -> stopRecording(name) },
                         onPlayPersonalVoice = { file -> playPersonalVoice(file) },
                         onDeletePersonalVoice = { file -> deletePersonalVoice(file) },
-                        onStopPersonalPlayback = { stopPersonalPlayback() }
+                        onStopPersonalPlayback = { stopPersonalPlayback() },
+                        samplePreparationStatus = samplePreparationStatus.toMap(),
+                        preparingSample = preparingSample,
+                        onPrepareVoiceSample = { file -> prepareVoiceSample(file) }
                     )
                 }
             }
@@ -227,9 +233,35 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
     private fun deletePersonalVoice(file: File) {
         if (playingFile == file.absolutePath) stopPersonalPlayback()
-        if (file.exists() && file.delete()) recordingMessage = "Profil suara dihapus dari perangkat."
-        else recordingMessage = "Profil suara tidak dapat dihapus."
+        val prepared = File(file.parentFile, file.nameWithoutExtension + "_prepared_22050.wav")
+        val deleted = !file.exists() || file.delete()
+        if (deleted) {
+            prepared.delete()
+            samplePreparationStatus.remove(file.absolutePath)
+            recordingMessage = "Profil suara dan WAV turunannya dihapus dari perangkat."
+        } else recordingMessage = "Profil suara tidak dapat dihapus."
         refreshPersonalVoices()
+    }
+
+    private fun prepareVoiceSample(source: File) {
+        if (preparingSample != null) return
+        preparingSample = source.absolutePath
+        samplePreparationStatus[source.absolutePath] = "Menyiapkan audio WAV lokal…"
+        Thread {
+            try {
+                val result = VoiceSamplePreparer.prepare(source)
+                val summary = "WAV siap: ${result.wavFile.name} · ${"%.1f".format(Locale.US, result.durationSeconds)} detik · peak ${"%.2f".format(Locale.US, result.peak)} · RMS ${"%.3f".format(Locale.US, result.rms)}\n${result.guidance}"
+                runOnUiThread {
+                    samplePreparationStatus[source.absolutePath] = summary
+                    preparingSample = null
+                }
+            } catch (error: Exception) {
+                runOnUiThread {
+                    samplePreparationStatus[source.absolutePath] = "Gagal menyiapkan WAV: ${error.message ?: error.javaClass.simpleName}"
+                    preparingSample = null
+                }
+            }
+        }.start()
     }
 
     private fun importAndInspectModel(uri: Uri) {
@@ -297,7 +329,10 @@ private fun PersonalTtsScreen(
     onStopRecording: (String) -> Unit,
     onPlayPersonalVoice: (File) -> Unit,
     onDeletePersonalVoice: (File) -> Unit,
-    onStopPersonalPlayback: () -> Unit
+    onStopPersonalPlayback: () -> Unit,
+    samplePreparationStatus: Map<String, String>,
+    preparingSample: String?,
+    onPrepareVoiceSample: (File) -> Unit
 ) {
     var text by remember { mutableStateOf("Halo! Ini adalah suara dari aplikasi suaraKita.") }
     var rate by remember { mutableFloatStateOf(1.0f) }
@@ -353,7 +388,7 @@ private fun PersonalTtsScreen(
 
         Divider()
         Text("Suara Pribadi", style = MaterialTheme.typography.titleLarge)
-        Text("Rekam contoh suara langsung dari mikrofon tablet. Rekaman disimpan secara lokal dan belum otomatis menjadi model voice cloning.", style = MaterialTheme.typography.bodyMedium)
+        Text("Rekam contoh suara langsung dari mikrofon tablet. Rekaman asli tetap disimpan; tombol persiapan membuat salinan WAV mono PCM 16-bit 22.05 kHz secara offline untuk bahan evaluasi voice cloning.", style = MaterialTheme.typography.bodyMedium)
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(value = profileName, onValueChange = { profileName = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Nama profil suara") }, singleLine = true)
@@ -377,12 +412,19 @@ private fun PersonalTtsScreen(
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(profile.name, style = MaterialTheme.typography.titleMedium)
-                    Text("M4A · ${(profile.file.length() / 1024).coerceAtLeast(1)} KB", style = MaterialTheme.typography.bodySmall)
+                    Text("Rekaman asli · M4A · ${(profile.file.length() / 1024).coerceAtLeast(1)} KB", style = MaterialTheme.typography.bodySmall)
+                    val preparedFile = File(profile.file.parentFile, profile.file.nameWithoutExtension + "_prepared_22050.wav")
+                    if (preparedFile.exists()) Text("Sampel siap · WAV mono PCM 16-bit · 22.05 kHz · ${(preparedFile.length() / 1024).coerceAtLeast(1)} KB", style = MaterialTheme.typography.bodySmall)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (playingFile == profile.file.absolutePath) OutlinedButton(onClick = onStopPersonalPlayback) { Text("Hentikan") }
                         else Button(onClick = { onPlayPersonalVoice(profile.file) }) { Text("Dengarkan") }
                         TextButton(onClick = { onDeletePersonalVoice(profile.file) }) { Text("Hapus") }
                     }
+                    OutlinedButton(
+                        onClick = { onPrepareVoiceSample(profile.file) },
+                        enabled = preparingSample == null
+                    ) { Text(if (preparedFile.exists()) "Buat ulang WAV" else "Siapkan sampel untuk cloning") }
+                    samplePreparationStatus[profile.file.absolutePath]?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 }
             }
         }
@@ -397,7 +439,15 @@ private fun PersonalTtsScreen(
                 Text(modelStatus, style = MaterialTheme.typography.bodyMedium)
                 if (modelFileName.isNotBlank()) Text("File: $modelFileName", style = MaterialTheme.typography.bodySmall)
                 if (modelDetails.isNotBlank()) Text(modelDetails, style = MaterialTheme.typography.bodySmall)
-                Text("Catatan: tahap ini baru memvalidasi pembukaan model. Sintesis ArboTTS belum aktif karena frontend fonem Indonesia dan pemetaan input VITS belum diintegrasikan.", style = MaterialTheme.typography.bodySmall)
+                Text("Catatan: tahap ini baru memvalidasi pembukaan model. Sintesis ArboTTS dan voice cloning belum aktif. WAV yang disiapkan di atas belum otomatis menjadi suara sintetis.", style = MaterialTheme.typography.bodySmall)
+            }
+        }
+        Text("Pemeriksaan kesiapan sampel", style = MaterialTheme.typography.titleLarge)
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text("Format referensi cloning", style = MaterialTheme.typography.titleMedium)
+                Text("Persiapan lokal: decode M4A/AAC → mono → resampling 22.05 kHz → WAV PCM 16-bit. Aplikasi menampilkan durasi, peak, RMS, dan saran kualitas dasar.")
+                Text("Ini adalah tahap persiapan audio, bukan voice cloning. Model ArboTTS Studio Clone pada arsip riset memakai stack Python/PyTorch/KittenTTS; belum tersedia sebagai engine Android offline yang teruji.", style = MaterialTheme.typography.bodySmall)
             }
         }
         Text("Tahap pengembangan berikutnya", style = MaterialTheme.typography.titleLarge)
@@ -410,6 +460,6 @@ private fun PersonalTtsScreen(
                 Text("5. Integrasi model voice cloning offline untuk Suara Pribadi")
             }
         }
-        Text("Versi 0.3.0 menambahkan pengelolaan rekaman suara pribadi secara lokal. TTS utama masih menggunakan Android TextToSpeech; rekaman pribadi belum menjadi suara sintetis.", style = MaterialTheme.typography.bodySmall)
+        Text("Versi 0.4.0 menambahkan persiapan sampel suara pribadi ke WAV standar dan pemeriksaan kualitas dasar. TTS utama masih menggunakan Android TextToSpeech; voice cloning belum diaktifkan.", style = MaterialTheme.typography.bodySmall)
     }
 }
