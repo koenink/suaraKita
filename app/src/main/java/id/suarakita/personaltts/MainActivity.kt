@@ -1,6 +1,11 @@
 package id.suarakita.personaltts
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.media.MediaPlayer
+import android.media.MediaRecorder
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.Voice
@@ -37,11 +42,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
+
+private data class VoiceProfile(val name: String, val file: File)
 
 class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var tts: TextToSpeech? = null
@@ -54,8 +63,17 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var modelDetails by mutableStateOf("")
     private var modelFileName by mutableStateOf("")
 
+    private val personalVoices = mutableStateListOf<VoiceProfile>()
+    private var isRecording by mutableStateOf(false)
+    private var recordingMessage by mutableStateOf("Rekaman disimpan hanya di perangkat ini.")
+    private var recorder: MediaRecorder? = null
+    private var currentRecordingFile: File? = null
+    private var player: MediaPlayer? = null
+    private var playingFile by mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        refreshPersonalVoices()
         tts = TextToSpeech(this, this)
 
         setContent {
@@ -75,15 +93,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                         onSpeak = { text, rate, pitch ->
                             tts?.setSpeechRate(rate)
                             tts?.setPitch(pitch)
-                            val result = tts?.speak(
-                                text,
-                                TextToSpeech.QUEUE_FLUSH,
-                                null,
-                                "suaraKita-${System.currentTimeMillis()}"
-                            )
-                            status = if (result == TextToSpeech.ERROR) {
-                                "Gagal memulai suara. Periksa engine TTS perangkat."
-                            } else "Sedang membacakan teks dengan engine Android."
+                            val result = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "suaraKita-${System.currentTimeMillis()}")
+                            status = if (result == TextToSpeech.ERROR) "Gagal memulai suara. Periksa engine TTS perangkat." else "Sedang membacakan teks dengan engine Android."
                         },
                         onStop = {
                             tts?.stop()
@@ -92,7 +103,16 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                         modelStatus = modelStatus,
                         modelDetails = modelDetails,
                         modelFileName = modelFileName,
-                        onImportModel = { uri -> importAndInspectModel(uri) }
+                        onImportModel = { uri -> importAndInspectModel(uri) },
+                        personalVoices = personalVoices.toList(),
+                        isRecording = isRecording,
+                        recordingMessage = recordingMessage,
+                        playingFile = playingFile,
+                        onStartRecording = { name -> startRecording(name) },
+                        onStopRecording = { name -> stopRecording(name) },
+                        onPlayPersonalVoice = { file -> playPersonalVoice(file) },
+                        onDeletePersonalVoice = { file -> deletePersonalVoice(file) },
+                        onStopPersonalPlayback = { stopPersonalPlayback() }
                     )
                 }
             }
@@ -103,28 +123,113 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         if (result == TextToSpeech.SUCCESS) {
             engineReady = true
             val languageResult = tts?.setLanguage(Locale("id", "ID"))
-            languageAvailable = languageResult != null &&
-                languageResult != TextToSpeech.LANG_MISSING_DATA &&
-                languageResult != TextToSpeech.LANG_NOT_SUPPORTED
-
-            val available = tts?.voices
-                ?.filter { it.locale.language == "id" }
-                ?.sortedBy { it.name.lowercase(Locale.ROOT) }
-                ?: emptyList()
+            languageAvailable = languageResult != null && languageResult != TextToSpeech.LANG_MISSING_DATA && languageResult != TextToSpeech.LANG_NOT_SUPPORTED
+            val available = tts?.voices?.filter { it.locale.language == "id" }?.sortedBy { it.name.lowercase(Locale.ROOT) } ?: emptyList()
             voices.clear()
             voices.addAll(available)
-            selectedVoice = available.firstOrNull { !it.isNetworkConnectionRequired }
-                ?: available.firstOrNull()
+            selectedVoice = available.firstOrNull { !it.isNetworkConnectionRequired } ?: available.firstOrNull()
             selectedVoice?.let { tts?.setVoice(it) }
-
             status = when {
                 !languageAvailable -> "Engine siap, tetapi data suara Indonesia belum tersedia."
                 selectedVoice != null -> "Engine siap. Suara Indonesia ditemukan: ${available.size}."
                 else -> "Engine siap. Menggunakan suara default perangkat."
             }
-        } else {
-            status = "Mesin Text-to-Speech gagal diinisialisasi."
+        } else status = "Mesin Text-to-Speech gagal diinisialisasi."
+    }
+
+    private fun personalVoiceDirectory(): File = File(filesDir, "personal_voices").apply { mkdirs() }
+
+    private fun refreshPersonalVoices() {
+        val files = personalVoiceDirectory().listFiles()?.filter { it.isFile && it.extension == "m4a" }?.sortedByDescending { it.lastModified() } ?: emptyList()
+        personalVoices.clear()
+        personalVoices.addAll(files.map { file ->
+            val base = file.nameWithoutExtension.substringAfter("__", file.nameWithoutExtension)
+            VoiceProfile(base.replace('_', ' ').ifBlank { "Suara pribadi" }, file)
+        })
+    }
+
+    @Suppress("DEPRECATION")
+    private fun createRecorder(): MediaRecorder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) MediaRecorder(this) else MediaRecorder()
+
+    private fun startRecording(profileName: String) {
+        if (isRecording) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            recordingMessage = "Izin mikrofon belum diberikan. Tekan tombol rekam lagi lalu izinkan akses mikrofon."
+            return
         }
+        val safeName = profileName.trim().lowercase(Locale.ROOT)
+            .replace(Regex("[^a-z0-9]+"), "_").trim('_').take(32).ifBlank { "suara_pribadi" }
+        val output = File(personalVoiceDirectory(), "${System.currentTimeMillis()}__${safeName}.m4a")
+        try {
+            val newRecorder = createRecorder()
+            newRecorder.setAudioSource(MediaRecorder.AudioSource.MIC)
+            newRecorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+            newRecorder.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+            newRecorder.setAudioSamplingRate(44100)
+            newRecorder.setAudioEncodingBitRate(128000)
+            newRecorder.setOutputFile(output.absolutePath)
+            newRecorder.prepare()
+            newRecorder.start()
+            recorder = newRecorder
+            currentRecordingFile = output
+            isRecording = true
+            recordingMessage = "Sedang merekam profil: ${profileName.trim().ifBlank { "Suara pribadi" }}. Tekan Selesai untuk menyimpan."
+        } catch (error: Exception) {
+            runCatching { recorder?.release() }
+            recorder = null
+            output.delete()
+            recordingMessage = "Gagal memulai rekaman: ${error.message ?: "periksa mikrofon"}"
+        }
+    }
+
+    private fun stopRecording(profileName: String) {
+        if (!isRecording) return
+        val output = currentRecordingFile
+        try {
+            recorder?.stop()
+            recordingMessage = "Rekaman berhasil disimpan di perangkat."
+        } catch (error: Exception) {
+            output?.delete()
+            recordingMessage = "Rekaman terlalu singkat atau gagal disimpan. Coba rekam sedikit lebih lama."
+        } finally {
+            runCatching { recorder?.reset() }
+            runCatching { recorder?.release() }
+            recorder = null
+            currentRecordingFile = null
+            isRecording = false
+            refreshPersonalVoices()
+        }
+    }
+
+    private fun playPersonalVoice(file: File) {
+        stopPersonalPlayback()
+        try {
+            player = MediaPlayer().apply {
+                setDataSource(file.absolutePath)
+                setOnCompletionListener { stopPersonalPlayback() }
+                prepare()
+                start()
+            }
+            playingFile = file.absolutePath
+            recordingMessage = "Memutar rekaman: ${file.nameWithoutExtension.substringAfter("__", "Suara pribadi").replace('_', ' ')}"
+        } catch (error: Exception) {
+            stopPersonalPlayback()
+            recordingMessage = "Tidak dapat memutar rekaman: ${error.message ?: "file tidak terbaca"}"
+        }
+    }
+
+    private fun stopPersonalPlayback() {
+        runCatching { player?.stop() }
+        runCatching { player?.release() }
+        player = null
+        playingFile = null
+    }
+
+    private fun deletePersonalVoice(file: File) {
+        if (playingFile == file.absolutePath) stopPersonalPlayback()
+        if (file.exists() && file.delete()) recordingMessage = "Profil suara dihapus dari perangkat."
+        else recordingMessage = "Profil suara tidak dapat dihapus."
+        refreshPersonalVoices()
     }
 
     private fun importAndInspectModel(uri: Uri) {
@@ -139,18 +244,12 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     FileOutputStream(destination).use { output -> input.copyTo(output) }
                 }
                 require(destination.length() > 1024) { "File terlalu kecil atau bukan model ONNX yang valid." }
-
                 val environment = OrtEnvironment.getEnvironment()
                 val options = OrtSession.SessionOptions()
-                val session = try {
-                    environment.createSession(destination.absolutePath, options)
-                } finally {
-                    options.close()
-                }
+                val session = try { environment.createSession(destination.absolutePath, options) } finally { options.close() }
                 val inputNames = session.inputNames.joinToString(", ")
                 val outputNames = session.outputNames.joinToString(", ")
                 session.close()
-
                 runOnUiThread {
                     modelFileName = destination.name
                     modelStatus = "Model ONNX berhasil dibuka oleh ONNX Runtime Android."
@@ -166,6 +265,9 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     }
 
     override fun onDestroy() {
+        if (isRecording) runCatching { recorder?.stop() }
+        runCatching { recorder?.release() }
+        stopPersonalPlayback()
         tts?.stop()
         tts?.shutdown()
         tts = null
@@ -186,24 +288,33 @@ private fun PersonalTtsScreen(
     modelStatus: String,
     modelDetails: String,
     modelFileName: String,
-    onImportModel: (Uri) -> Unit
+    onImportModel: (Uri) -> Unit,
+    personalVoices: List<VoiceProfile>,
+    isRecording: Boolean,
+    recordingMessage: String,
+    playingFile: String?,
+    onStartRecording: (String) -> Unit,
+    onStopRecording: (String) -> Unit,
+    onPlayPersonalVoice: (File) -> Unit,
+    onDeletePersonalVoice: (File) -> Unit,
+    onStopPersonalPlayback: () -> Unit
 ) {
     var text by remember { mutableStateOf("Halo! Ini adalah suara dari aplikasi suaraKita.") }
     var rate by remember { mutableFloatStateOf(1.0f) }
     var pitch by remember { mutableFloatStateOf(1.0f) }
     var showVoiceOptions by remember { mutableStateOf(false) }
-    val modelPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri -> if (uri != null) onImportModel(uri) }
+    var profileName by remember { mutableStateOf("Suara Saya") }
+    val context = LocalContext.current
+    val modelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) onImportModel(uri) }
+    val microphonePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) onStartRecording(profileName) 
+    }
 
-    Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
-    ) {
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
         Text("suaraKita", style = MaterialTheme.typography.headlineLarge)
         Text("Personal TTS · Ruang kerja suara", style = MaterialTheme.typography.titleMedium)
 
-        Card(modifier = Modifier.fillMaxWidth()) {
+        Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Status engine", style = MaterialTheme.typography.titleMedium)
                 Text(status)
@@ -213,36 +324,19 @@ private fun PersonalTtsScreen(
         }
 
         Text("Buat suara", style = MaterialTheme.typography.titleLarge)
-        OutlinedTextField(
-            value = text,
-            onValueChange = { text = it },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("Teks yang akan dibacakan") },
-            minLines = 5
-        )
-
+        OutlinedTextField(value = text, onValueChange = { text = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Teks yang akan dibacakan") }, minLines = 5)
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Suara sistem", style = MaterialTheme.typography.titleMedium)
                 Text(selectedVoice?.name ?: "Suara default perangkat")
                 if (voices.isNotEmpty()) {
-                    TextButton(onClick = { showVoiceOptions = !showVoiceOptions }) {
-                        Text(if (showVoiceOptions) "Tutup pilihan suara" else "Pilih suara Indonesia (${voices.size})")
+                    TextButton(onClick = { showVoiceOptions = !showVoiceOptions }) { Text(if (showVoiceOptions) "Tutup pilihan suara" else "Pilih suara Indonesia (${voices.size})") }
+                    if (showVoiceOptions) voices.forEach { voice ->
+                        TextButton(onClick = { onVoiceSelected(voice); showVoiceOptions = false }) { Text(voice.name + if (voice.isNetworkConnectionRequired) " · online" else " · offline") }
                     }
-                    if (showVoiceOptions) {
-                        voices.forEach { voice ->
-                            TextButton(onClick = {
-                                onVoiceSelected(voice)
-                                showVoiceOptions = false
-                            }) { Text(voice.name + if (voice.isNetworkConnectionRequired) " · online" else " · offline") }
-                        }
-                    }
-                } else {
-                    Text("Daftar suara Indonesia mengikuti engine TTS yang terpasang di Android.", style = MaterialTheme.typography.bodySmall)
-                }
+                } else Text("Daftar suara Indonesia mengikuti engine TTS yang terpasang di Android.", style = MaterialTheme.typography.bodySmall)
             }
         }
-
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Pengaturan suara", style = MaterialTheme.typography.titleMedium)
@@ -252,10 +346,45 @@ private fun PersonalTtsScreen(
                 Slider(value = pitch, onValueChange = { pitch = it }, valueRange = 0.7f..1.3f)
             }
         }
-
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Button(onClick = { onSpeak(text.trim(), rate, pitch) }, enabled = engineReady && text.isNotBlank()) { Text("Putar") }
             OutlinedButton(onClick = onStop, enabled = engineReady) { Text("Hentikan") }
+        }
+
+        Divider()
+        Text("Suara Pribadi", style = MaterialTheme.typography.titleLarge)
+        Text("Rekam contoh suara langsung dari mikrofon tablet. Rekaman disimpan secara lokal dan belum otomatis menjadi model voice cloning.", style = MaterialTheme.typography.bodyMedium)
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(value = profileName, onValueChange = { profileName = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Nama profil suara") }, singleLine = true)
+                if (!isRecording) {
+                    Button(onClick = {
+                        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                            onStartRecording(profileName)
+                        } else microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+                    }, modifier = Modifier.fillMaxWidth()) { Text("Mulai Rekam") }
+                } else {
+                    Text("● MEREKAM", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.titleMedium)
+                    Button(onClick = { onStopRecording(profileName) }, modifier = Modifier.fillMaxWidth()) { Text("Selesai & Simpan") }
+                }
+                Text(recordingMessage, style = MaterialTheme.typography.bodySmall)
+            }
+        }
+        Text("Koleksi suara (${personalVoices.size})", style = MaterialTheme.typography.titleMedium)
+        if (personalVoices.isEmpty()) {
+            Text("Belum ada rekaman. Buat profil pertama melalui tombol Mulai Rekam.", style = MaterialTheme.typography.bodySmall)
+        } else personalVoices.forEach { profile ->
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(profile.name, style = MaterialTheme.typography.titleMedium)
+                    Text("M4A · ${(profile.file.length() / 1024).coerceAtLeast(1)} KB", style = MaterialTheme.typography.bodySmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (playingFile == profile.file.absolutePath) OutlinedButton(onClick = onStopPersonalPlayback) { Text("Hentikan") }
+                        else Button(onClick = { onPlayPersonalVoice(profile.file) }) { Text("Dengarkan") }
+                        TextButton(onClick = { onDeletePersonalVoice(profile.file) }) { Text("Hapus") }
+                    }
+                }
+            }
         }
 
         Divider()
@@ -268,13 +397,9 @@ private fun PersonalTtsScreen(
                 Text(modelStatus, style = MaterialTheme.typography.bodyMedium)
                 if (modelFileName.isNotBlank()) Text("File: $modelFileName", style = MaterialTheme.typography.bodySmall)
                 if (modelDetails.isNotBlank()) Text(modelDetails, style = MaterialTheme.typography.bodySmall)
-                Text(
-                    "Catatan: tahap ini baru memvalidasi pembukaan model. Sintesis ArboTTS belum aktif karena frontend fonem Indonesia dan pemetaan input VITS belum diintegrasikan.",
-                    style = MaterialTheme.typography.bodySmall
-                )
+                Text("Catatan: tahap ini baru memvalidasi pembukaan model. Sintesis ArboTTS belum aktif karena frontend fonem Indonesia dan pemetaan input VITS belum diintegrasikan.", style = MaterialTheme.typography.bodySmall)
             }
         }
-
         Text("Tahap pengembangan berikutnya", style = MaterialTheme.typography.titleLarge)
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -282,12 +407,9 @@ private fun PersonalTtsScreen(
                 Text("2. Integrasi input dan output model Omar/Nina")
                 Text("3. Riwayat proyek dan pustaka audio")
                 Text("4. Potong, gabung, jeda, dan ekspor WAV/MP3")
+                Text("5. Integrasi model voice cloning offline untuk Suara Pribadi")
             }
         }
-
-        Text(
-            "Versi 0.2.0 masih menggunakan Android TextToSpeech untuk pemutaran. Ketersediaan suara offline bergantung pada paket suara yang terpasang. Tidak ada permintaan jaringan dari aplikasi ini.",
-            style = MaterialTheme.typography.bodySmall
-        )
+        Text("Versi 0.3.0 menambahkan pengelolaan rekaman suara pribadi secara lokal. TTS utama masih menggunakan Android TextToSpeech; rekaman pribadi belum menjadi suara sintetis.", style = MaterialTheme.typography.bodySmall)
     }
 }
