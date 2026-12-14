@@ -74,8 +74,14 @@ val packageEspeakNgData = tasks.register<Zip>("packageEspeakNgData") {
     destinationDirectory.set(espeakAssetsOutput)
 }
 
-tasks.configureEach {
-    if (name == "mapDebugSourceSetPaths") {
-        dependsOn(packageEspeakNgData)
-    }
+// The generated asset directory is consumed by AGP's asset merge task.
+// Declare the dependency explicitly to satisfy Gradle 8.11 task validation.
+tasks.named("mergeDebugAssets") {
+    dependsOn(packageEspeakNgData)
+}
+
+// Keep source-set path discovery ordered after the generated asset archive
+// is prepared, so AGP sees the generated asset directory consistently.
+tasks.named("mapDebugSourceSetPaths") {
+    dependsOn(packageEspeakNgData)
 }
