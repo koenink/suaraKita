@@ -9,6 +9,18 @@ plugins {
 val espeakDataOutput = layout.buildDirectory.dir("generated/espeak-ng-data")
 val espeakAssetsOutput = layout.buildDirectory.dir("generated/espeak-assets")
 
+// Register the packaging task before connecting its output to Android assets.
+val packageEspeakNgData = tasks.register<Zip>("packageEspeakNgData") {
+    dependsOn("externalNativeBuildDebug")
+    from(espeakDataOutput) { into("espeak-ng-data") }
+    from("src/main/cpp/third_party/espeak-ng/COPYING") {
+        into("licenses")
+        rename { "eSpeak-NG-GPL-3.0.txt" }
+    }
+    archiveFileName.set("espeak-ng-data.zip")
+    destinationDirectory.set(espeakAssetsOutput)
+}
+
 android {
     namespace = "id.suarakita.personaltts"
     compileSdk = 35
@@ -38,7 +50,11 @@ android {
         }
     }
 
-    sourceSets.getByName("main").assets.srcDir(espeakAssetsOutput)
+    // Use a task-backed Provider, not a plain generated-directory path.
+    // This exposes the producer dependency to Gradle/AGP asset merging.
+    sourceSets.getByName("main").assets.srcDir(
+        packageEspeakNgData.map { it.archiveFile.get().asFile.parentFile }
+    )
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -58,30 +74,4 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
-}
-
-
-// Build eSpeak NG's offline data with the host compiler during the Android build,
-// then package it as an app asset. Runtime never downloads voice data.
-val packageEspeakNgData = tasks.register<Zip>("packageEspeakNgData") {
-    dependsOn("externalNativeBuildDebug")
-    from(espeakDataOutput) { into("espeak-ng-data") }
-    from("src/main/cpp/third_party/espeak-ng/COPYING") {
-        into("licenses")
-        rename { "eSpeak-NG-GPL-3.0.txt" }
-    }
-    archiveFileName.set("espeak-ng-data.zip")
-    destinationDirectory.set(espeakAssetsOutput)
-}
-
-// The generated asset directory is consumed by AGP's asset merge task.
-// Declare the dependency explicitly to satisfy Gradle 8.11 task validation.
-tasks.named("mergeDebugAssets") {
-    dependsOn(packageEspeakNgData)
-}
-
-// Keep source-set path discovery ordered after the generated asset archive
-// is prepared, so AGP sees the generated asset directory consistently.
-tasks.named("mapDebugSourceSetPaths") {
-    dependsOn(packageEspeakNgData)
 }
