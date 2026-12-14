@@ -7,6 +7,7 @@ import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.speech.tts.TextToSpeech
 import android.speech.tts.Voice
 import androidx.activity.ComponentActivity
@@ -51,6 +52,61 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
 
+/** Split long input into sentence-aware chunks below conservative Android TTS limits. */
+private fun splitTextForSpeech(input: String, maxChunkLength: Int = 1800): List<String> {
+    val source = input.trim()
+    if (source.isEmpty()) return emptyList()
+    val sentenceParts = source.split(Regex("(?<=[.!?;:])\\s+|\\n+"))
+        .map { it.trim() }.filter { it.isNotEmpty() }
+    val result = mutableListOf<String>()
+    var current = StringBuilder()
+
+    fun flush() {
+        if (current.isNotEmpty()) {
+            result.add(current.toString().trim())
+            current = StringBuilder()
+        }
+    }
+
+    for (sentence in sentenceParts) {
+        if (sentence.length <= maxChunkLength) {
+            val extra = if (current.isEmpty()) sentence.length else sentence.length + 1
+            if (current.length + extra > maxChunkLength) flush()
+            if (current.isNotEmpty()) current.append(' ')
+            current.append(sentence)
+        } else {
+            flush()
+            val words = sentence.split(Regex("\\s+"))
+            var part = StringBuilder()
+            for (word in words) {
+                if (word.length > maxChunkLength) {
+                    if (part.isNotEmpty()) {
+                        result.add(part.toString())
+                        part = StringBuilder()
+                    }
+                    var start = 0
+                    while (start < word.length) {
+                        val end = (start + maxChunkLength).coerceAtMost(word.length)
+                        result.add(word.substring(start, end))
+                        start = end
+                    }
+                } else {
+                    val extra = if (part.isEmpty()) word.length else word.length + 1
+                    if (part.length + extra > maxChunkLength) {
+                        result.add(part.toString())
+                        part = StringBuilder()
+                    }
+                    if (part.isNotEmpty()) part.append(' ')
+                    part.append(word)
+                }
+            }
+            if (part.isNotEmpty()) result.add(part.toString())
+        }
+    }
+    flush()
+    return result
+}
+
 private data class VoiceProfile(val name: String, val file: File)
 
 class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
@@ -94,10 +150,29 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             status = "Suara sistem dipilih: ${voice.name}"
                         },
                         onSpeak = { text, rate, pitch ->
-                            tts?.setSpeechRate(rate)
-                            tts?.setPitch(pitch)
-                            val result = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "suaraKita-${System.currentTimeMillis()}")
-                            status = if (result == TextToSpeech.ERROR) "Gagal memulai suara. Periksa engine TTS perangkat." else "Sedang membacakan teks dengan engine Android."
+                            val engine = tts
+                            if (engine == null || !engineReady) {
+                                status = "Mesin TTS belum siap."
+                            } else {
+                                engine.setSpeechRate(rate)
+                                engine.setPitch(pitch)
+                                val chunks = splitTextForSpeech(text)
+                                var failed = false
+                                val requestId = System.currentTimeMillis()
+                                for ((index, chunk) in chunks.withIndex()) {
+                                    val queueMode = if (index == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+                                    val result = engine.speak(chunk, queueMode, null, "suaraKita-$requestId-$index")
+                                    if (result == TextToSpeech.ERROR) {
+                                        failed = true
+                                        break
+                                    }
+                                }
+                                status = when {
+                                    failed -> "Engine menolak salah satu bagian teks. Coba kurangi panjang teks atau periksa engine TTS."
+                                    chunks.size > 1 -> "Teks dibagi menjadi ${chunks.size} bagian dan diantrekan untuk dibacakan."
+                                    else -> "Sedang membacakan teks dengan engine Android."
+                                }
+                            }
                         },
                         onStop = {
                             tts?.stop()
@@ -270,12 +345,19 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         Thread {
             try {
                 val modelDir = File(filesDir, "models").apply { mkdirs() }
-                val destination = File(modelDir, "arbotts-imported.onnx")
+                val displayName = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) cursor.getString(0) else null
+                } ?: "model.onnx"
+                require(displayName.endsWith(".onnx", ignoreCase = true)) {
+                    "File yang dipilih bernama '$displayName', bukan file .onnx. Pilih file model utama berekstensi .onnx."
+                }
+                val safeFileName = displayName.replace(Regex("[^A-Za-z0-9._-]"), "_").take(100)
+                val destination = File(modelDir, safeFileName)
                 contentResolver.openInputStream(uri).use { input ->
-                    requireNotNull(input) { "File tidak dapat dibaca." }
+                    requireNotNull(input) { "File tidak dapat dibaca dari penyimpanan." }
                     FileOutputStream(destination).use { output -> input.copyTo(output) }
                 }
-                require(destination.length() > 1024) { "File terlalu kecil atau bukan model ONNX yang valid." }
+                require(destination.length() > 1024) { "File ONNX terlalu kecil (${destination.length()} byte). File mungkin tidak lengkap." }
                 val environment = OrtEnvironment.getEnvironment()
                 val options = OrtSession.SessionOptions()
                 val session = try { environment.createSession(destination.absolutePath, options) } finally { options.close() }
@@ -289,8 +371,10 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 }
             } catch (error: Exception) {
                 runOnUiThread {
-                    modelStatus = "Pemeriksaan model gagal: ${error.message ?: error.javaClass.simpleName}"
-                    modelDetails = "Pastikan file yang dipilih adalah model ONNX ArboTTS yang lengkap."
+                    modelStatus = "Pemeriksaan model gagal."
+                    val causes = generateSequence(error as Throwable?) { it.cause }
+                        .joinToString("\n") { "${it.javaClass.simpleName}: ${it.message ?: "tanpa detail"}" }
+                    modelDetails = "Detail diagnostik:\n$causes\n\nCatatan: file .onnx saja belum tentu cukup. Model dapat memerlukan file konfigurasi/vocabulary pendamping, operator khusus, atau bentuk input yang sesuai. Pemeriksaan ini belum menjalankan sintesis."
                 }
             }
         }.start()
@@ -434,7 +518,7 @@ private fun PersonalTtsScreen(
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Pemeriksaan model lokal", style = MaterialTheme.typography.titleMedium)
-                Text("Impor file .onnx dari penyimpanan perangkat. Aplikasi akan mencoba membuka model dengan ONNX Runtime Android dan menampilkan nama input/output.")
+                Text("Pilih file utama berekstensi .onnx. Pemeriksaan hanya menguji apakah ONNX Runtime Android dapat membuka graph; ini belum membuktikan model siap menghasilkan suara. Beberapa model memerlukan file konfigurasi dan vocabulary pendamping.")
                 Button(onClick = { modelPicker.launch(arrayOf("*/*")) }) { Text("Pilih file model ONNX") }
                 Text(modelStatus, style = MaterialTheme.typography.bodyMedium)
                 if (modelFileName.isNotBlank()) Text("File: $modelFileName", style = MaterialTheme.typography.bodySmall)
