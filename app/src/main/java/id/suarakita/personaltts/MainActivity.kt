@@ -193,7 +193,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                         onStopPersonalPlayback = { stopPersonalPlayback() },
                         samplePreparationStatus = samplePreparationStatus.toMap(),
                         preparingSample = preparingSample,
-                        onPrepareVoiceSample = { file -> prepareVoiceSample(file) }
+                        onPrepareVoiceSample = { file -> prepareVoiceSample(file) },
+                        onImportVoiceSample = { uri, name -> importVoiceSample(uri, name) }
                     )
                 }
             }
@@ -220,8 +221,29 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
     private fun personalVoiceDirectory(): File = File(filesDir, "personal_voices").apply { mkdirs() }
 
+    private fun importVoiceSample(uri: Uri, profileName: String) {
+        try {
+            val displayName = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) cursor.getString(0) else null
+            } ?: "sample.wav"
+            require(displayName.endsWith(".wav", ignoreCase = true)) { "Pilih file WAV. Format lain belum didukung untuk impor sampel." }
+            val safeName = profileName.trim().lowercase(Locale.ROOT)
+                .replace(Regex("[^a-z0-9]+"), "_").trim('_').take(32).ifBlank { "suara_pribadi" }
+            val destination = File(personalVoiceDirectory(), "${System.currentTimeMillis()}__${safeName}.wav")
+            contentResolver.openInputStream(uri).use { input ->
+                requireNotNull(input) { "File WAV tidak dapat dibaca." }
+                FileOutputStream(destination).use { output -> input.copyTo(output) }
+            }
+            require(destination.length() > 1024) { "File WAV terlalu kecil atau kosong." }
+            refreshPersonalVoices()
+            recordingMessage = "File WAV berhasil diimpor: ${destination.name}. Tekan Siapkan sampel untuk memeriksa format dan kualitasnya."
+        } catch (error: Exception) {
+            recordingMessage = "Impor WAV gagal: ${error.message ?: error.javaClass.simpleName}"
+        }
+    }
+
     private fun refreshPersonalVoices() {
-        val files = personalVoiceDirectory().listFiles()?.filter { it.isFile && it.extension == "m4a" }?.sortedByDescending { it.lastModified() } ?: emptyList()
+        val files = personalVoiceDirectory().listFiles()?.filter { it.isFile && it.extension.lowercase(Locale.ROOT) in setOf("m4a", "wav") }?.sortedByDescending { it.lastModified() } ?: emptyList()
         personalVoices.clear()
         personalVoices.addAll(files.map { file ->
             val base = file.nameWithoutExtension.substringAfter("__", file.nameWithoutExtension)
@@ -416,7 +438,8 @@ private fun PersonalTtsScreen(
     onStopPersonalPlayback: () -> Unit,
     samplePreparationStatus: Map<String, String>,
     preparingSample: String?,
-    onPrepareVoiceSample: (File) -> Unit
+    onPrepareVoiceSample: (File) -> Unit,
+    onImportVoiceSample: (Uri, String) -> Unit
 ) {
     var text by remember { mutableStateOf("Halo! Ini adalah suara dari aplikasi suaraKita.") }
     var rate by remember { mutableFloatStateOf(1.0f) }
@@ -426,7 +449,10 @@ private fun PersonalTtsScreen(
     val context = LocalContext.current
     val modelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) onImportModel(uri) }
     val microphonePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) onStartRecording(profileName) 
+        if (granted) onStartRecording(profileName)
+    }
+    val wavPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) onImportVoiceSample(uri, profileName)
     }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -472,7 +498,7 @@ private fun PersonalTtsScreen(
 
         Divider()
         Text("Suara Pribadi", style = MaterialTheme.typography.titleLarge)
-        Text("Rekam contoh suara langsung dari mikrofon tablet. Rekaman asli tetap disimpan; tombol persiapan membuat salinan WAV mono PCM 16-bit 22.05 kHz secara offline untuk bahan evaluasi voice cloning.", style = MaterialTheme.typography.bodyMedium)
+        Text("Kamu bisa merekam langsung atau mengimpor file WAV dari perangkat lain. Untuk hasil lebih bersih, rekam di ruangan tenang lalu impor WAV. Tombol persiapan menormalkan format menjadi WAV mono PCM 16-bit 22.05 kHz secara offline.", style = MaterialTheme.typography.bodyMedium)
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(value = profileName, onValueChange = { profileName = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Nama profil suara") }, singleLine = true)
@@ -486,6 +512,7 @@ private fun PersonalTtsScreen(
                     Text("● MEREKAM", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.titleMedium)
                     Button(onClick = { onStopRecording(profileName) }, modifier = Modifier.fillMaxWidth()) { Text("Selesai & Simpan") }
                 }
+                OutlinedButton(onClick = { wavPicker.launch(arrayOf("audio/wav", "audio/x-wav", "audio/vnd.wave")) }, modifier = Modifier.fillMaxWidth(), enabled = !isRecording) { Text("Impor file WAV") }
                 Text(recordingMessage, style = MaterialTheme.typography.bodySmall)
             }
         }
@@ -496,7 +523,7 @@ private fun PersonalTtsScreen(
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(profile.name, style = MaterialTheme.typography.titleMedium)
-                    Text("Rekaman asli · M4A · ${(profile.file.length() / 1024).coerceAtLeast(1)} KB", style = MaterialTheme.typography.bodySmall)
+                    Text("Sumber · ${profile.file.extension.uppercase(Locale.ROOT)} · ${(profile.file.length() / 1024).coerceAtLeast(1)} KB", style = MaterialTheme.typography.bodySmall)
                     val preparedFile = File(profile.file.parentFile, profile.file.nameWithoutExtension + "_prepared_22050.wav")
                     if (preparedFile.exists()) Text("Sampel siap · WAV mono PCM 16-bit · 22.05 kHz · ${(preparedFile.length() / 1024).coerceAtLeast(1)} KB", style = MaterialTheme.typography.bodySmall)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -544,6 +571,6 @@ private fun PersonalTtsScreen(
                 Text("5. Integrasi model voice cloning offline untuk Suara Pribadi")
             }
         }
-        Text("Versi 0.4.0 menambahkan persiapan sampel suara pribadi ke WAV standar dan pemeriksaan kualitas dasar. TTS utama masih menggunakan Android TextToSpeech; voice cloning belum diaktifkan.", style = MaterialTheme.typography.bodySmall)
+        Text("Versi 0.4.2 mendukung impor WAV sebagai alternatif rekaman mikrofon. Persiapan sampel dan pemeriksaan kualitas berjalan lokal; voice cloning belum diaktifkan.", style = MaterialTheme.typography.bodySmall)
     }
 }

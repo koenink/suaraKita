@@ -26,13 +26,20 @@ object VoiceSamplePreparer {
 
     fun prepare(source: File, targetRate: Int = 22_050): Result {
         require(source.exists() && source.length() > 1024) { "File rekaman tidak ditemukan atau terlalu kecil." }
-        val extractor = MediaExtractor()
-        var decoder: MediaCodec? = null
-        val pcm = ByteArrayOutputStream()
+        val pcm: ByteArrayOutputStream
         var sourceRate = 0
         var sourceChannels = 1
-        try {
-            extractor.setDataSource(source.absolutePath)
+        if (source.extension.equals("wav", ignoreCase = true)) {
+            val wav = readPcmWav(source)
+            pcm = ByteArrayOutputStream().apply { write(wav.third) }
+            sourceRate = wav.first
+            sourceChannels = wav.second
+        } else {
+            val extractor = MediaExtractor()
+            var decoder: MediaCodec? = null
+            pcm = ByteArrayOutputStream()
+            try {
+                extractor.setDataSource(source.absolutePath)
             var audioTrack = -1
             var inputFormat: MediaFormat? = null
             for (i in 0 until extractor.trackCount) {
@@ -98,10 +105,11 @@ object VoiceSamplePreparer {
                 sourceRate = inputFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
                 sourceChannels = inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
             }
-        } finally {
-            runCatching { decoder?.stop() }
-            runCatching { decoder?.release() }
-            extractor.release()
+            } finally {
+                runCatching { decoder?.stop() }
+                runCatching { decoder?.release() }
+                extractor.release()
+            }
         }
 
         val raw = pcm.toByteArray()
@@ -148,6 +156,47 @@ object VoiceSamplePreparer {
             else -> "Format siap sebagai WAV mono PCM 16-bit 22.05 kHz. Pastikan hanya suara yang diizinkan."
         }
         return Result(output, duration, targetRate, peak, rms, guidance)
+    }
+
+    /** Read standard little-endian RIFF/WAVE PCM 16-bit files, including extra metadata chunks. */
+    private fun readPcmWav(file: File): Triple<Int, Int, ByteArray> {
+        val bytes = file.readBytes()
+        require(bytes.size >= 44) { "Header WAV tidak lengkap." }
+        fun ascii(offset: Int, length: Int) = String(bytes, offset, length, Charsets.US_ASCII)
+        fun u16(offset: Int) = (bytes[offset].toInt() and 0xff) or ((bytes[offset + 1].toInt() and 0xff) shl 8)
+        fun u32(offset: Int): Long = (bytes[offset].toLong() and 0xff) or
+            ((bytes[offset + 1].toLong() and 0xff) shl 8) or
+            ((bytes[offset + 2].toLong() and 0xff) shl 16) or
+            ((bytes[offset + 3].toLong() and 0xff) shl 24)
+        require(ascii(0, 4) == "RIFF" && ascii(8, 4) == "WAVE") { "File bukan WAV RIFF standar." }
+        var offset = 12
+        var format = -1
+        var channels = 0
+        var rate = 0
+        var bits = 0
+        var dataOffset = -1
+        var dataSize = 0
+        while (offset + 8 <= bytes.size) {
+            val chunk = ascii(offset, 4)
+            val size = u32(offset + 4).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+            val start = offset + 8
+            if (start + size > bytes.size) break
+            when (chunk) {
+                "fmt " -> if (size >= 16) {
+                    format = u16(start)
+                    channels = u16(start + 2)
+                    rate = u32(start + 4).toInt()
+                    bits = u16(start + 14)
+                }
+                "data" -> { dataOffset = start; dataSize = size; break }
+            }
+            offset = start + size + (size and 1)
+        }
+        require(format == 1 && bits == 16) { "WAV harus berupa PCM 16-bit tanpa kompresi." }
+        require(channels in 1..2 && rate > 0) { "WAV harus mono atau stereo dengan sample rate valid." }
+        require(dataOffset >= 0 && dataSize >= channels * 2) { "Chunk audio WAV tidak ditemukan atau kosong." }
+        val usable = dataSize - (dataSize % (channels * 2))
+        return Triple(rate, channels, bytes.copyOfRange(dataOffset, dataOffset + usable))
     }
 
     private fun writeWav(file: File, samples: ShortArray, sampleRate: Int) {
