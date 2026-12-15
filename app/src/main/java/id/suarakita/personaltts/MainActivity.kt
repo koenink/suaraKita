@@ -533,6 +533,7 @@ private fun PersonalTtsScreen(
     val context = LocalContext.current
     var noise by remember { mutableFloatStateOf(0.667f) }
     var noiseW by remember { mutableFloatStateOf(0.8f) }
+    var dictionary by remember { mutableStateOf(PronunciationStore.load(context)) }
     var speechEngine by remember { mutableStateOf(SpeechEngine.SYSTEM) }
     val wavSaver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/wav")) { uri ->
         if (uri != null) onExportNeural(uri)
@@ -610,6 +611,16 @@ private fun PersonalTtsScreen(
             }
         }
         val persona = speechEngine.persona
+        if (persona != null) {
+            OutlinedTextField(
+                value = dictionary,
+                onValueChange = { dictionary = it; PronunciationStore.save(context, it) },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Kamus pelafalan (kata=ucapan)") },
+                minLines = 3,
+                maxLines = 8
+            )
+        }
         if (speechEngine == SpeechEngine.SYSTEM) {
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 Button(onClick = { onSpeak(text.trim(), rate, pitch) }, enabled = engineReady && text.isNotBlank()) { Text("Putar") }
@@ -670,7 +681,7 @@ private fun PersonalTtsScreen(
                     OutlinedButton(
                         onClick = { onPrepareVoiceSample(profile.file) },
                         enabled = preparingSample == null
-                    ) { Text(if (preparedFile.exists()) "Buat ulang WAV" else "Siapkan sampel untuk cloning") }
+                    ) { Text(if (preparedFile.exists()) "Buat ulang WAV" else "Siapkan sampel") }
                     samplePreparationStatus[profile.file.absolutePath]?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 }
             }
@@ -693,28 +704,14 @@ private fun PersonalTtsScreen(
                 Button(onClick = { ninaModelPicker.launch(arrayOf("application/octet-stream", "application/onnx", "*/*")) }) { Text("Pasang model Nina (.onnx)") }
             }
         }
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("Status integrasi", style = MaterialTheme.typography.titleSmall)
-                Text("Tahap ini menyimpan model ke ruang privat aplikasi, memasangkan konfigurasi fonem yang benar, dan memvalidasi input/output graph ONNX. Setelah terpasang, pilih Omar atau Nina di bagian Buat suara.", style = MaterialTheme.typography.bodySmall)
-            }
-        }
         Text("Pemeriksaan kesiapan sampel", style = MaterialTheme.typography.titleLarge)
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text("Format referensi cloning", style = MaterialTheme.typography.titleMedium)
                 Text("Persiapan lokal: decode M4A/AAC → mono → resampling 22.05 kHz → WAV PCM 16-bit. Aplikasi menampilkan durasi, peak, RMS, dan saran kualitas dasar.")
-                Text("Ini adalah tahap persiapan audio, bukan voice cloning. Model ArboTTS Studio Clone pada arsip riset memakai stack Python/PyTorch/KittenTTS; belum tersedia sebagai engine Android offline yang teruji.", style = MaterialTheme.typography.bodySmall)
+                Text("Sampel disimpan untuk eksperimen voice cloning. Fitur cloning belum tersedia.", style = MaterialTheme.typography.bodySmall)
             }
         }
-        Text("Tahap pengembangan berikutnya", style = MaterialTheme.typography.titleLarge)
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("1. Riwayat proyek dan pustaka audio")
-                Text("2. Potong, gabung, jeda, dan ekspor MP3")
-                Text("3. Integrasi model voice cloning offline untuk Suara Pribadi")
-            }
-        }
-        Text("Versi 0.6.0 menambahkan sintesis Omar/Nina dan simpan WAV. Voice cloning belum tersedia.", style = MaterialTheme.typography.bodySmall)
+        Text("suaraKita 0.7.0", style = MaterialTheme.typography.bodySmall)
     }
 }

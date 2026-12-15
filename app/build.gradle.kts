@@ -63,14 +63,26 @@ android {
         applicationId = "id.suarakita.personaltts"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "0.6.0"
+        versionCode = 9
+        versionName = "0.7.0"
 
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild {
             cmake {
                 arguments += listOf("-DESPEAK_DATA_OUTPUT=${espeakDataOutput.get().asFile.absolutePath}")
                 targets += listOf("suara_espeak")
+            }
+        }
+    }
+
+    // Fixed signing key from CI secrets, so a new APK installs over the old one.
+    signingConfigs {
+        getByName("debug") {
+            System.getenv("SUARAKITA_KEYSTORE")?.let { path ->
+                storeFile = file(path)
+                storePassword = System.getenv("SUARAKITA_KEYSTORE_PASSWORD")
+                keyAlias = "suarakita"
+                keyPassword = System.getenv("SUARAKITA_KEYSTORE_PASSWORD")
             }
         }
     }
