@@ -12,6 +12,8 @@ import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
 import org.json.JSONObject
 
+class AudioChunk(val samples: FloatArray, val sampleRate: Int)
+
 /** Runs an already-tokenized ArboTTS v2 voice model and writes mono PCM16 WAV. */
 object ArboOnnxSynthesizer {
     private data class LoadedModel(val session: OrtSession, val sampleRate: Int)
@@ -23,15 +25,14 @@ object ArboOnnxSynthesizer {
      * does not guess phonemes from spelling.
      */
     @Synchronized
-    fun synthesize(
+    fun generate(
         context: Context,
         persona: ArboModelManager.Persona,
         phonemeIds: IntArray,
-        destination: File,
         noiseScale: Float = 0.667f,
         lengthScale: Float = 1.0f,
         noiseW: Float = 0.8f
-    ): File {
+    ): AudioChunk {
         require(phonemeIds.isNotEmpty()) { "Urutan fonem kosong." }
         val modelFile = File(context.filesDir, "arbotts/${persona.key}/model.onnx")
         val configFile = File(context.filesDir, "arbotts/${persona.key}/config.json")
@@ -80,8 +81,7 @@ object ArboOnnxSynthesizer {
             result.close()
         }
         require(samples.isNotEmpty()) { "Model tidak menghasilkan sampel audio." }
-        writePcm16Wav(destination, samples, loadedModel.sampleRate)
-        return destination
+        return AudioChunk(samples, loadedModel.sampleRate)
     }
 
     private fun flattenFloats(value: Any?, target: MutableList<Float>) {
@@ -95,7 +95,7 @@ object ArboOnnxSynthesizer {
         }
     }
 
-    private fun writePcm16Wav(file: File, samples: FloatArray, sampleRate: Int) {
+    fun writePcm16Wav(file: File, samples: FloatArray, sampleRate: Int) {
         file.parentFile?.mkdirs()
         val dataBytes = samples.size * 2
         val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
@@ -120,6 +120,7 @@ object ArboOnnxSynthesizer {
         }
     }
 
+    @Synchronized
     fun release() {
         loaded.values.forEach { runCatching { it.session.close() } }
         loaded.clear()

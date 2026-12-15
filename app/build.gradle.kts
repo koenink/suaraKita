@@ -12,7 +12,9 @@ val espeakAssetsOutput = layout.buildDirectory.dir("generated/espeak-assets")
 // Register the packaging task before connecting its output to Android assets.
 val packageEspeakNgData = tasks.register<Zip>("packageEspeakNgData") {
     dependsOn("externalNativeBuildDebug")
-    from(espeakDataOutput) { into("espeak-ng-data") }
+    // CMake already writes <output>/espeak-ng-data. Put its CONTENTS at the zip root,
+    // because the app extracts the zip straight into filesDir/espeak-ng-data.
+    from(espeakDataOutput.map { it.dir("espeak-ng-data") })
     from("src/main/cpp/third_party/espeak-ng/COPYING") {
         into("licenses")
         rename { "eSpeak-NG-GPL-3.0.txt" }
@@ -29,8 +31,8 @@ android {
         applicationId = "id.suarakita.personaltts"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "0.5.0"
+        versionCode = 8
+        versionName = "0.6.0"
 
         ndk { abiFilters += "arm64-v8a" }
         externalNativeBuild {
@@ -73,5 +75,6 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.32.0")
+    testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

@@ -50,3 +50,13 @@ jobs:
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 14
+
+      - name: Unit test
+        run: gradle --no-daemon testDebugUnitTest
+
+      - name: Test Indonesian phonemes and data layout
+        run: |
+          BIN=$(find app/.cxx -type f -name espeak-ng -path '*espeak-host-data-build*' | head -1)
+          DATA=$(find app/.cxx -type d -name espeak-ng-data -path '*espeak-host-data-build*' | head -1)
+          test -x "$BIN" && test -d "$DATA"
+          python3 tools/test_fonem.py --apk app/build/outputs/apk/debug/app-debug.apk --espeak "$BIN" --data "$(dirname "$DATA")"

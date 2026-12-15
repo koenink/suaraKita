@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -30,6 +31,7 @@ import androidx.compose.material3.Divider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -42,6 +44,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.LocalContext
@@ -53,7 +56,7 @@ import java.io.FileOutputStream
 import java.util.Locale
 
 /** Split long input into sentence-aware chunks below conservative Android TTS limits. */
-private fun splitTextForSpeech(input: String, maxChunkLength: Int = 1800): List<String> {
+internal fun splitTextForSpeech(input: String, maxChunkLength: Int = 1800): List<String> {
     val source = input.trim()
     if (source.isEmpty()) return emptyList()
     val sentenceParts = source.split(Regex("(?<=[.!?;:])\\s+|\\n+"))
@@ -109,6 +112,13 @@ private fun splitTextForSpeech(input: String, maxChunkLength: Int = 1800): List<
 
 private data class VoiceProfile(val name: String, val file: File)
 
+private enum class SpeechEngine(val label: String, val persona: ArboModelManager.Persona?) {
+    SYSTEM("Sistem Android", null),
+    OMAR("Omar · neural pria", ArboModelManager.Persona.OMAR),
+    NINA("Nina · neural wanita", ArboModelManager.Persona.NINA),
+    CLONE("Suara rekaman (voice cloning)", null)
+}
+
 class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var tts: TextToSpeech? = null
     private var engineReady by mutableStateOf(false)
@@ -128,6 +138,9 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var currentRecordingFile: File? = null
     private var player: MediaPlayer? = null
     private var playingFile by mutableStateOf<String?>(null)
+    private var neuralBusy by mutableStateOf(false)
+    private var neuralStatus by mutableStateOf("Belum ada audio neural.")
+    private var neuralFile by mutableStateOf<File?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -149,7 +162,14 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             tts?.setVoice(voice)
                             status = "Suara sistem dipilih: ${voice.name}"
                         },
+                        neuralBusy = neuralBusy,
+                        neuralStatus = neuralStatus,
+                        neuralFile = neuralFile,
+                        onGenerateNeural = { persona, text, rate -> generateNeural(persona, text, rate) },
+                        onPlayNeural = { playNeural() },
+                        onExportNeural = { uri -> exportNeural(uri) },
                         onSpeak = { text, rate, pitch ->
+                            stopPersonalPlayback()
                             val engine = tts
                             if (engine == null || !engineReady) {
                                 status = "Mesin TTS belum siap."
@@ -360,6 +380,72 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         }.start()
     }
 
+    private fun generateNeural(persona: ArboModelManager.Persona, text: String, rate: Float) {
+        if (neuralBusy) return
+        stopPersonalPlayback()
+        tts?.stop()
+        neuralBusy = true
+        neuralStatus = "Membuat suara ${persona.displayName}…"
+        val previous = neuralFile
+        neuralFile = null
+        val appContext = applicationContext
+        Thread {
+            // runCatching also catches native load errors and OutOfMemoryError.
+            val result = runCatching {
+                previous?.delete()
+                val output = File(appContext.cacheDir, "neural-${persona.key}-${System.currentTimeMillis()}.wav")
+                ArboTtsEngine.synthesize(appContext, persona, text, output, lengthScale = 1f / rate)
+            }
+            runOnUiThread {
+                neuralBusy = false
+                result.onSuccess {
+                    neuralFile = it
+                    neuralStatus = "Audio ${persona.displayName} siap. Tekan Putar hasil atau Simpan WAV."
+                }.onFailure {
+                    neuralStatus = "Gagal membuat suara: ${it.message ?: it.javaClass.simpleName}"
+                }
+            }
+        }.start()
+    }
+
+    private fun playNeural() {
+        val file = neuralFile ?: return
+        stopPersonalPlayback()
+        tts?.stop()
+        try {
+            player = MediaPlayer().apply {
+                setDataSource(file.absolutePath)
+                setOnCompletionListener { stopPersonalPlayback() }
+                prepare()
+                start()
+            }
+            playingFile = file.absolutePath
+        } catch (error: Exception) {
+            stopPersonalPlayback()
+            neuralStatus = "Tidak dapat memutar hasil: ${error.message ?: error.javaClass.simpleName}"
+        }
+    }
+
+    private fun exportNeural(uri: Uri) {
+        val source = neuralFile
+        if (source == null) {
+            neuralStatus = "Audio sudah tidak tersedia. Buat ulang suaranya."
+            return
+        }
+        Thread {
+            val result = runCatching {
+                contentResolver.openOutputStream(uri, "w").use { output ->
+                    requireNotNull(output) { "Lokasi tujuan tidak dapat ditulis." }
+                    source.inputStream().use { it.copyTo(output) }
+                }
+            }
+            runOnUiThread {
+                neuralStatus = if (result.isSuccess) "WAV berhasil disimpan."
+                else "Gagal menyimpan WAV: ${result.exceptionOrNull()?.message}"
+            }
+        }.start()
+    }
+
     private fun refreshArboModels() {
         omarModelStatus = ArboModelManager.status(this, ArboModelManager.Persona.OMAR)
         ninaModelStatus = ArboModelManager.status(this, ArboModelManager.Persona.NINA)
@@ -404,6 +490,12 @@ private fun PersonalTtsScreen(
     selectedVoice: Voice?,
     onVoiceSelected: (Voice) -> Unit,
     onSpeak: (String, Float, Float) -> Unit,
+    neuralBusy: Boolean,
+    neuralStatus: String,
+    neuralFile: File?,
+    onGenerateNeural: (ArboModelManager.Persona, String, Float) -> Unit,
+    onPlayNeural: () -> Unit,
+    onExportNeural: (Uri) -> Unit,
     onStop: () -> Unit,
     omarModelStatus: String,
     ninaModelStatus: String,
@@ -428,6 +520,10 @@ private fun PersonalTtsScreen(
     var showVoiceOptions by remember { mutableStateOf(false) }
     var profileName by remember { mutableStateOf("Suara Saya") }
     val context = LocalContext.current
+    var speechEngine by remember { mutableStateOf(SpeechEngine.SYSTEM) }
+    val wavSaver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/wav")) { uri ->
+        if (uri != null) onExportNeural(uri)
+    }
     val omarModelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) onImportArboModel(uri, "omar") }
     val ninaModelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) onImportArboModel(uri, "nina") }
     val microphonePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -453,29 +549,69 @@ private fun PersonalTtsScreen(
         Text("Buat suara", style = MaterialTheme.typography.titleLarge)
         OutlinedTextField(value = text, onValueChange = { text = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Teks yang akan dibacakan") }, minLines = 5)
         Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Suara sistem", style = MaterialTheme.typography.titleMedium)
-                Text(selectedVoice?.name ?: "Suara default perangkat")
-                if (voices.isNotEmpty()) {
-                    TextButton(onClick = { showVoiceOptions = !showVoiceOptions }) { Text(if (showVoiceOptions) "Tutup pilihan suara" else "Pilih suara Indonesia (${voices.size})") }
-                    if (showVoiceOptions) voices.forEach { voice ->
-                        TextButton(onClick = { onVoiceSelected(voice); showVoiceOptions = false }) { Text(voice.name + if (voice.isNetworkConnectionRequired) " · online" else " · offline") }
+            Column(Modifier.padding(12.dp)) {
+                Text("Pilih suara", style = MaterialTheme.typography.titleMedium)
+                SpeechEngine.values().forEach { option ->
+                    Row(
+                        Modifier.fillMaxWidth().selectable(selected = speechEngine == option, onClick = { speechEngine = option }),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(selected = speechEngine == option, onClick = { speechEngine = option })
+                        Text(option.label)
                     }
-                } else Text("Daftar suara Indonesia mengikuti engine TTS yang terpasang di Android.", style = MaterialTheme.typography.bodySmall)
+                }
             }
         }
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Pengaturan suara", style = MaterialTheme.typography.titleMedium)
-                Text("Kecepatan: ${"%.2f".format(rate)}x")
-                Slider(value = rate, onValueChange = { rate = it }, valueRange = 0.6f..1.4f)
-                Text("Pitch: ${"%.2f".format(pitch)}x")
-                Slider(value = pitch, onValueChange = { pitch = it }, valueRange = 0.7f..1.3f)
+        if (speechEngine == SpeechEngine.SYSTEM) {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Suara sistem", style = MaterialTheme.typography.titleMedium)
+                    Text(selectedVoice?.name ?: "Suara default perangkat")
+                    if (voices.isNotEmpty()) {
+                        TextButton(onClick = { showVoiceOptions = !showVoiceOptions }) { Text(if (showVoiceOptions) "Tutup pilihan suara" else "Pilih suara Indonesia (${voices.size})") }
+                        if (showVoiceOptions) voices.forEach { voice ->
+                            TextButton(onClick = { onVoiceSelected(voice); showVoiceOptions = false }) { Text(voice.name + if (voice.isNetworkConnectionRequired) " · online" else " · offline") }
+                        }
+                    } else Text("Daftar suara Indonesia mengikuti engine TTS yang terpasang di Android.", style = MaterialTheme.typography.bodySmall)
+                }
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Button(onClick = { onSpeak(text.trim(), rate, pitch) }, enabled = engineReady && text.isNotBlank()) { Text("Putar") }
-            OutlinedButton(onClick = onStop, enabled = engineReady) { Text("Hentikan") }
+        if (speechEngine == SpeechEngine.CLONE) {
+            Text("Voice cloning belum tersedia: belum ada model cloning offline di aplikasi ini. Rekamanmu (${personalVoices.size}) tetap tersimpan di bagian Suara Pribadi.", color = MaterialTheme.colorScheme.error)
+        } else {
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Pengaturan suara", style = MaterialTheme.typography.titleMedium)
+                    Text("Kecepatan: ${"%.2f".format(rate)}x")
+                    Slider(value = rate, onValueChange = { rate = it }, valueRange = 0.6f..1.4f)
+                    if (speechEngine == SpeechEngine.SYSTEM) {
+                        Text("Pitch: ${"%.2f".format(pitch)}x")
+                        Slider(value = pitch, onValueChange = { pitch = it }, valueRange = 0.7f..1.3f)
+                    }
+                }
+            }
+        }
+        val persona = speechEngine.persona
+        if (speechEngine == SpeechEngine.SYSTEM) {
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Button(onClick = { onSpeak(text.trim(), rate, pitch) }, enabled = engineReady && text.isNotBlank()) { Text("Putar") }
+                OutlinedButton(onClick = onStop, enabled = engineReady) { Text("Hentikan") }
+            }
+        } else if (persona != null) {
+            Button(
+                onClick = { onGenerateNeural(persona, text.trim(), rate) },
+                enabled = !neuralBusy && text.isNotBlank()
+            ) { Text(if (neuralBusy) "Memproses…" else "Buat suara ${persona.displayName}") }
+        }
+        if (speechEngine != SpeechEngine.CLONE && (persona != null || neuralFile != null)) {
+            Text(neuralStatus, style = MaterialTheme.typography.bodySmall)
+            if (neuralFile != null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    if (playingFile == neuralFile.absolutePath) OutlinedButton(onClick = onStopPersonalPlayback) { Text("Hentikan") }
+                    else Button(onClick = onPlayNeural) { Text("Putar hasil") }
+                    OutlinedButton(onClick = { wavSaver.launch(neuralFile.name) }) { Text("Simpan WAV") }
+                }
+            }
         }
 
         Divider()
@@ -542,7 +678,7 @@ private fun PersonalTtsScreen(
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("Status integrasi", style = MaterialTheme.typography.titleSmall)
-                Text("Tahap ini menyimpan model ke ruang privat aplikasi, memasangkan konfigurasi fonem yang benar, dan memvalidasi input/output graph ONNX. Tombol untuk menghasilkan audio Omar/Nina akan diaktifkan setelah frontend fonem Indonesia offline terintegrasi.", style = MaterialTheme.typography.bodySmall)
+                Text("Tahap ini menyimpan model ke ruang privat aplikasi, memasangkan konfigurasi fonem yang benar, dan memvalidasi input/output graph ONNX. Setelah terpasang, pilih Omar atau Nina di bagian Buat suara.", style = MaterialTheme.typography.bodySmall)
             }
         }
         Text("Pemeriksaan kesiapan sampel", style = MaterialTheme.typography.titleLarge)
@@ -556,13 +692,11 @@ private fun PersonalTtsScreen(
         Text("Tahap pengembangan berikutnya", style = MaterialTheme.typography.titleLarge)
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("1. Frontend fonem Indonesia offline")
-                Text("2. Integrasi input dan output model Omar/Nina")
-                Text("3. Riwayat proyek dan pustaka audio")
-                Text("4. Potong, gabung, jeda, dan ekspor WAV/MP3")
-                Text("5. Integrasi model voice cloning offline untuk Suara Pribadi")
+                Text("1. Riwayat proyek dan pustaka audio")
+                Text("2. Potong, gabung, jeda, dan ekspor MP3")
+                Text("3. Integrasi model voice cloning offline untuk Suara Pribadi")
             }
         }
-        Text("Versi 0.5.0 menambahkan pemasangan model Omar/Nina dengan konfigurasi fonem yang cocok. Sintesis neural dan voice cloning masih dalam tahap integrasi.", style = MaterialTheme.typography.bodySmall)
+        Text("Versi 0.6.0 menambahkan sintesis Omar/Nina dan simpan WAV. Voice cloning belum tersedia.", style = MaterialTheme.typography.bodySmall)
     }
 }

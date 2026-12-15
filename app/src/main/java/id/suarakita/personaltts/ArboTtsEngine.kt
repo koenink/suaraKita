@@ -18,16 +18,27 @@ object ArboTtsEngine {
         lengthScale: Float = 1.0f,
         noiseW: Float = 0.8f
     ): File {
-        val tokenIds = EspeakNgFrontend.textToPhonemeIds(context, persona, text)
-        return ArboOnnxSynthesizer.synthesize(
-            context = context,
-            persona = persona,
-            phonemeIds = tokenIds,
-            destination = destination,
-            noiseScale = noiseScale,
-            lengthScale = lengthScale,
-            noiseW = noiseW
-        )
+        // Short chunks keep each ONNX run, and its memory use, small.
+        val chunks = splitTextForSpeech(text, 250)
+            .filter { chunk -> chunk.any { it.isLetterOrDigit() } }
+        require(chunks.isNotEmpty()) { "Naskah masih kosong." }
+        var sampleRate = 0
+        val parts = ArrayList<FloatArray>()
+        for (chunk in chunks) {
+            val tokenIds = EspeakNgFrontend.textToPhonemeIds(context, persona, chunk)
+            val audio = ArboOnnxSynthesizer.generate(context, persona, tokenIds, noiseScale, lengthScale, noiseW)
+            sampleRate = audio.sampleRate
+            if (parts.isNotEmpty()) parts.add(FloatArray(sampleRate / 5)) // 0.2 s pause
+            parts.add(audio.samples)
+        }
+        val samples = FloatArray(parts.sumOf { it.size })
+        var offset = 0
+        for (part in parts) {
+            part.copyInto(samples, offset)
+            offset += part.size
+        }
+        ArboOnnxSynthesizer.writePcm16Wav(destination, samples, sampleRate)
+        return destination
     }
 
     fun release() {

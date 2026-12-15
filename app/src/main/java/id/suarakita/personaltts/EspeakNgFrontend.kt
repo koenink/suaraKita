@@ -36,9 +36,13 @@ object EspeakNgFrontend {
         require(clean.isNotEmpty()) { "Naskah masih kosong." }
         ensureInitialized(context)
 
-        val raw = native.nativeTextToPhonemes(clean)
-        require(raw.isNotBlank()) { "eSpeak NG tidak menghasilkan fonem. Periksa teks dan data suara Indonesia." }
-        val corrected = applyIndonesianLexicon(clean, raw, loadLexicon(context))
+        val rules = loadLexicon(context)
+        val corrected = splitClauses(clean).joinToString(" ") { clause ->
+            val raw = stripLanguageFlags(native.nativeTextToPhonemes(clause.text))
+            require(raw.isNotBlank()) { "eSpeak NG tidak menghasilkan fonem. Periksa teks dan data suara Indonesia." }
+            applyIndonesianLexicon(clause.text, raw, rules) + clause.mark
+        }
+        require(corrected.isNotBlank()) { "Teks tidak berisi huruf atau angka yang bisa dibacakan." }
         // Arbo's Python frontend requests tie=false. Remove any tie joiners a
         // platform build may emit, and normalize clause/newline whitespace.
         val untied = corrected.replace("\u200D", "").replace("\u0361", "")
@@ -139,13 +143,7 @@ object EspeakNgFrontend {
         // frontend and source text have an unambiguous one-to-one word count.
         if (words.size != phonemeWords.size) return raw
         for (index in words.indices) {
-            val sourceWord = words[index]
-            val leading = sourceWord.takeWhile { !it.isLetterOrDigit() && it != '_' }
-            val trailing = sourceWord.takeLastWhile { !it.isLetterOrDigit() && it != '_' }
-            val coreEnd = sourceWord.length - trailing.length
-            val core = sourceWord.substring(leading.length.coerceAtMost(coreEnd), coreEnd.coerceAtLeast(leading.length))
-            val correctedWord = resolveWord(core, phonemeWords[index], lexicon)
-            phonemeWords[index] = leading + correctedWord + trailing
+            phonemeWords[index] = resolveWord(words[index], phonemeWords[index], lexicon)
         }
         return phonemeWords.joinToString(" ")
     }

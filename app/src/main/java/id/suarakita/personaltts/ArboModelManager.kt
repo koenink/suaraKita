@@ -24,7 +24,7 @@ object ArboModelManager {
         val model = File(dir, "model.onnx")
         val config = File(dir, "config.json")
         return if (model.exists() && model.length() > 1024 && config.exists()) {
-            "Terpasang · ${(model.length() / 1024 / 1024).coerceAtLeast(1)} MB · konfigurasi tersedia. Sintesis belum diaktifkan."
+            "Terpasang · ${(model.length() / 1024 / 1024).coerceAtLeast(1)} MB · konfigurasi tersedia. Pilih di halaman Buat Suara."
         } else "Belum dipasang. Impor file ONNX ${persona.displayName}."
     }
 
@@ -76,6 +76,7 @@ object ArboModelManager {
             "Graph ONNX tidak cocok. Input terdeteksi: ${inputs.joinToString()}; output: ${outputs.joinToString()}"
         }
         val finalModel = File(dir, "model.onnx")
+        ArboOnnxSynthesizer.release() // drop a cached session of the old model
         if (finalModel.exists()) finalModel.delete()
         require(temporary.renameTo(finalModel)) { "Model tervalidasi tetapi gagal disimpan." }
         return "Berhasil dipasang dan divalidasi · ${persona.displayName} · ${finalModel.length() / 1024 / 1024} MB. Input: ${inputs.joinToString()}; output: ${outputs.joinToString()}."
