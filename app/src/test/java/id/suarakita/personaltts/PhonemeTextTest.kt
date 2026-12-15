@@ -15,8 +15,18 @@ class PhonemeTextTest {
     )
 
     @Test fun dropsQuotesButKeepsApostrophe() = assertEquals(
-        listOf(Clause("Jum'at", "!")),
+        listOf(Clause("Jum'at", ".")),
         splitClauses("\"Jum'at\"!")
+    )
+
+    @Test fun replacesRareMarks() = assertEquals(
+        listOf(Clause("Ingat", ","), Clause("serius", "?"), Clause("Ya", ".")),
+        splitClauses("Ingat: serius?! Ya!")
+    )
+
+    @Test fun splitsBySentence() = assertEquals(
+        listOf("Halo semuanya!", "Apa kabar?", "Baik."),
+        splitSentences("Halo semuanya! Apa kabar?\nBaik.")
     )
 
     @Test fun removesLanguageFlags() = assertEquals("faɪl", stripLanguageFlags("(en)faɪl(id)"))
