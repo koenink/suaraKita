@@ -16,20 +16,26 @@ object ArboTtsEngine {
         destination: File,
         noiseScale: Float = 0.667f,
         lengthScale: Float = 1.0f,
-        noiseW: Float = 0.8f
+        noiseW: Float = 0.8f,
+        shouldCancel: () -> Boolean = { false },
+        onProgress: (Int, Int) -> Unit = { _, _ -> }
     ): File {
         // Short chunks keep each ONNX run, and its memory use, small.
         val dictionary = parseDictionary(PronunciationStore.load(context))
         val chunks = splitSentences(normalizeText(text, dictionary))
             .flatMap { splitTextForSpeech(it, 220) }
         require(chunks.isNotEmpty()) { "Naskah masih kosong." }
+        val pauseSeconds = appSettings(context).getFloat("pause", 0.25f)
+        val volume = appSettings(context).getFloat("volume", 1.0f)
         var sampleRate = 0
         val parts = ArrayList<FloatArray>()
-        for (chunk in chunks) {
+        chunks.forEachIndexed { index, chunk ->
+            if (shouldCancel()) throw java.util.concurrent.CancellationException()
+            onProgress(index + 1, chunks.size)
             val tokenIds = EspeakNgFrontend.textToPhonemeIds(context, persona, chunk)
             val audio = ArboOnnxSynthesizer.generate(context, persona, tokenIds, noiseScale, lengthScale, noiseW)
             sampleRate = audio.sampleRate
-            if (parts.isNotEmpty()) parts.add(FloatArray(sampleRate / 5)) // 0.2 s pause
+            if (parts.isNotEmpty()) parts.add(FloatArray((sampleRate * pauseSeconds).toInt()))
             parts.add(audio.samples)
         }
         val samples = FloatArray(parts.sumOf { it.size })
@@ -38,6 +44,8 @@ object ArboTtsEngine {
             part.copyInto(samples, offset)
             offset += part.size
         }
+        if (shouldCancel()) throw java.util.concurrent.CancellationException()
+        for (i in samples.indices) samples[i] *= volume
         ArboOnnxSynthesizer.writePcm16Wav(destination, samples, sampleRate)
         return destination
     }

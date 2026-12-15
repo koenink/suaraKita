@@ -46,6 +46,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.runtime.key
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.TabRow
+import androidx.compose.material3.Tab
+import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
@@ -141,6 +147,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var neuralBusy by mutableStateOf(false)
     private var neuralStatus by mutableStateOf("Belum ada audio neural.")
     private var neuralFile by mutableStateOf<File?>(null)
+    private var neuralProgress by mutableStateOf(0f)
+    private val cancelNeural = java.util.concurrent.atomic.AtomicBoolean(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -169,6 +177,11 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             generateNeural(persona, text, rate, noise, noiseW)
                         },
                         onPlayNeural = { playNeural() },
+                        neuralProgress = neuralProgress,
+                        onCancelNeural = {
+                            cancelNeural.set(true)
+                            neuralStatus = "Membatalkan setelah kalimat ini…"
+                        },
                         onExportNeural = { uri -> exportNeural(uri) },
                         onSpeak = { text, rate, pitch ->
                             stopPersonalPlayback()
@@ -393,6 +406,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         stopPersonalPlayback()
         tts?.stop()
         neuralBusy = true
+        neuralProgress = 0f
+        cancelNeural.set(false)
         neuralStatus = "Membuat suara ${persona.displayName}…"
         val previous = neuralFile
         neuralFile = null
@@ -404,7 +419,14 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                 val output = File(appContext.cacheDir, "neural-${persona.key}-${System.currentTimeMillis()}.wav")
                 ArboTtsEngine.synthesize(
                     appContext, persona, text, output,
-                    noiseScale = noise, lengthScale = 1f / rate, noiseW = noiseW
+                    noiseScale = noise, lengthScale = 1f / rate, noiseW = noiseW,
+                    shouldCancel = { cancelNeural.get() },
+                    onProgress = { done, total ->
+                        runOnUiThread {
+                            neuralProgress = (done - 1f) / total
+                            if (!cancelNeural.get()) neuralStatus = "Memproses kalimat $done dari $total…"
+                        }
+                    }
                 )
             }
             runOnUiThread {
@@ -413,7 +435,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     neuralFile = it
                     neuralStatus = "Audio ${persona.displayName} siap. Tekan Putar hasil atau Simpan WAV."
                 }.onFailure {
-                    neuralStatus = "Gagal membuat suara: ${it.message ?: it.javaClass.simpleName}"
+                    neuralStatus = if (it is java.util.concurrent.CancellationException) "Dibatalkan."
+                    else "Gagal membuat suara: ${it.message ?: it.javaClass.simpleName}"
                 }
             }
         }.start()
@@ -506,6 +529,8 @@ private fun PersonalTtsScreen(
     neuralFile: File?,
     onGenerateNeural: (ArboModelManager.Persona, String, Float, Float, Float) -> Unit,
     onPlayNeural: () -> Unit,
+    neuralProgress: Float,
+    onCancelNeural: () -> Unit,
     onExportNeural: (Uri) -> Unit,
     onStop: () -> Unit,
     omarModelStatus: String,
@@ -525,16 +550,27 @@ private fun PersonalTtsScreen(
     onPrepareVoiceSample: (File) -> Unit,
     onImportVoiceSample: (Uri, String) -> Unit
 ) {
-    var text by remember { mutableStateOf("Halo! Ini adalah suara dari aplikasi suaraKita.") }
-    var rate by remember { mutableFloatStateOf(1.0f) }
-    var pitch by remember { mutableFloatStateOf(1.0f) }
+    val context = LocalContext.current
+    val prefs = remember { appSettings(context) }
+    var text by remember { mutableStateOf(prefs.getString("text", null) ?: "Halo! Ini adalah suara dari aplikasi suaraKita.") }
+    var rate by remember { mutableFloatStateOf(prefs.getFloat("rate", 1.0f)) }
+    var pitch by remember { mutableFloatStateOf(prefs.getFloat("pitch", 1.0f)) }
+    var pause by remember { mutableFloatStateOf(prefs.getFloat("pause", 0.25f)) }
+    var volume by remember { mutableFloatStateOf(prefs.getFloat("volume", 1.0f)) }
+    var tab by remember { mutableStateOf(0) }
     var showVoiceOptions by remember { mutableStateOf(false) }
     var profileName by remember { mutableStateOf("Suara Saya") }
-    val context = LocalContext.current
-    var noise by remember { mutableFloatStateOf(0.667f) }
-    var noiseW by remember { mutableFloatStateOf(0.8f) }
+    var noise by remember { mutableFloatStateOf(prefs.getFloat("noise", 0.667f)) }
+    var noiseW by remember { mutableFloatStateOf(prefs.getFloat("noiseW", 0.8f)) }
     var dictionary by remember { mutableStateOf(PronunciationStore.load(context)) }
-    var speechEngine by remember { mutableStateOf(SpeechEngine.SYSTEM) }
+    var speechEngine by remember {
+        mutableStateOf(SpeechEngine.values().firstOrNull { it.name == prefs.getString("engine", null) } ?: SpeechEngine.SYSTEM)
+    }
+    LaunchedEffect(text, rate, pitch, pause, volume, noise, noiseW, speechEngine) {
+        prefs.edit().putString("text", text).putFloat("rate", rate).putFloat("pitch", pitch)
+            .putFloat("pause", pause).putFloat("volume", volume).putFloat("noise", noise)
+            .putFloat("noiseW", noiseW).putString("engine", speechEngine.name).apply()
+    }
     val wavSaver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/wav")) { uri ->
         if (uri != null) onExportNeural(uri)
     }
@@ -547,171 +583,204 @@ private fun PersonalTtsScreen(
         if (uri != null) onImportVoiceSample(uri, profileName)
     }
 
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        Text("suaraKita", style = MaterialTheme.typography.headlineLarge)
-        Text("Personal TTS · Ruang kerja suara", style = MaterialTheme.typography.titleMedium)
-
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Status engine", style = MaterialTheme.typography.titleMedium)
-                Text(status)
-                Text(if (languageAvailable) "Bahasa Indonesia: terdeteksi" else "Bahasa Indonesia: belum terverifikasi")
-                Text(if (engineReady) "Engine Android: siap" else "Engine Android: menyiapkan…")
+    Column(Modifier.fillMaxSize().systemBarsPadding()) {
+        Text("suaraKita", Modifier.padding(horizontal = 20.dp, vertical = 8.dp), style = MaterialTheme.typography.headlineMedium)
+        TabRow(selectedTabIndex = tab) {
+            listOf("Buat Suara", "Suara Pribadi", "Model").forEachIndexed { index, title ->
+                Tab(selected = tab == index, onClick = { tab = index }, text = { Text(title) })
             }
         }
-
-        Text("Buat suara", style = MaterialTheme.typography.titleLarge)
-        OutlinedTextField(value = text, onValueChange = { text = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Teks yang akan dibacakan") }, minLines = 5)
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(12.dp)) {
-                Text("Pilih suara", style = MaterialTheme.typography.titleMedium)
-                SpeechEngine.values().forEach { option ->
-                    Row(
-                        Modifier.fillMaxWidth().selectable(selected = speechEngine == option, onClick = { speechEngine = option }),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        RadioButton(selected = speechEngine == option, onClick = { speechEngine = option })
-                        Text(option.label)
-                    }
-                }
-            }
-        }
-        if (speechEngine == SpeechEngine.SYSTEM) {
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Suara sistem", style = MaterialTheme.typography.titleMedium)
-                    Text(selectedVoice?.name ?: "Suara default perangkat")
-                    if (voices.isNotEmpty()) {
-                        TextButton(onClick = { showVoiceOptions = !showVoiceOptions }) { Text(if (showVoiceOptions) "Tutup pilihan suara" else "Pilih suara Indonesia (${voices.size})") }
-                        if (showVoiceOptions) voices.forEach { voice ->
-                            TextButton(onClick = { onVoiceSelected(voice); showVoiceOptions = false }) { Text(voice.name + if (voice.isNetworkConnectionRequired) " · online" else " · offline") }
+        key(tab) {
+            Column(
+                Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                if (tab == 0) {
+                    Text("SETELAN", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.primary)
+                    OutlinedTextField(value = text, onValueChange = { text = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Naskah") }, minLines = 5)
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp)) {
+                            Text("Pilih suara", style = MaterialTheme.typography.titleMedium)
+                            SpeechEngine.values().forEach { option ->
+                                Row(
+                                    Modifier.fillMaxWidth().selectable(selected = speechEngine == option, onClick = { speechEngine = option }),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    RadioButton(selected = speechEngine == option, onClick = { speechEngine = option })
+                                    Text(option.label)
+                                }
+                            }
                         }
-                    } else Text("Daftar suara Indonesia mengikuti engine TTS yang terpasang di Android.", style = MaterialTheme.typography.bodySmall)
-                }
-            }
-        }
-        if (speechEngine == SpeechEngine.CLONE) {
-            Text("Voice cloning belum tersedia: belum ada model cloning offline di aplikasi ini. Rekamanmu (${personalVoices.size}) tetap tersimpan di bagian Suara Pribadi.", color = MaterialTheme.colorScheme.error)
-        } else {
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Pengaturan suara", style = MaterialTheme.typography.titleMedium)
-                    Text("Kecepatan: ${"%.2f".format(rate)}x")
-                    Slider(value = rate, onValueChange = { rate = it }, valueRange = 0.6f..1.4f)
+                    }
                     if (speechEngine == SpeechEngine.SYSTEM) {
-                        Text("Pitch: ${"%.2f".format(pitch)}x")
-                        Slider(value = pitch, onValueChange = { pitch = it }, valueRange = 0.7f..1.3f)
-                    } else {
-                        Text("Variasi nada: ${"%.2f".format(noise)}")
-                        Slider(value = noise, onValueChange = { noise = it }, valueRange = 0.1f..1.0f)
-                        Text("Variasi tempo: ${"%.2f".format(noiseW)}")
-                        Slider(value = noiseW, onValueChange = { noiseW = it }, valueRange = 0.1f..1.0f)
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Status engine", style = MaterialTheme.typography.titleMedium)
+                        Text(status)
+                        Text(if (languageAvailable) "Bahasa Indonesia: terdeteksi" else "Bahasa Indonesia: belum terverifikasi")
+                        Text(if (engineReady) "Engine Android: siap" else "Engine Android: menyiapkan…")
                     }
                 }
-            }
-        }
-        val persona = speechEngine.persona
-        if (persona != null) {
-            OutlinedTextField(
-                value = dictionary,
-                onValueChange = { dictionary = it; PronunciationStore.save(context, it) },
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("Kamus pelafalan (kata=ucapan)") },
-                minLines = 3,
-                maxLines = 8
-            )
-        }
-        if (speechEngine == SpeechEngine.SYSTEM) {
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Button(onClick = { onSpeak(text.trim(), rate, pitch) }, enabled = engineReady && text.isNotBlank()) { Text("Putar") }
-                OutlinedButton(onClick = onStop, enabled = engineReady) { Text("Hentikan") }
-            }
-        } else if (persona != null) {
-            Button(
-                onClick = { onGenerateNeural(persona, text.trim(), rate, noise, noiseW) },
-                enabled = !neuralBusy && text.isNotBlank()
-            ) { Text(if (neuralBusy) "Memproses…" else "Buat suara ${persona.displayName}") }
-        }
-        if (speechEngine != SpeechEngine.CLONE && (persona != null || neuralFile != null)) {
-            Text(neuralStatus, style = MaterialTheme.typography.bodySmall)
-            if (neuralFile != null) {
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    if (playingFile == neuralFile.absolutePath) OutlinedButton(onClick = onStopPersonalPlayback) { Text("Hentikan") }
-                    else Button(onClick = onPlayNeural) { Text("Putar hasil") }
-                    OutlinedButton(onClick = { wavSaver.launch(neuralFile.name) }) { Text("Simpan WAV") }
-                }
-            }
-        }
 
-        Divider()
-        Text("Suara Pribadi", style = MaterialTheme.typography.titleLarge)
-        Text("Kamu bisa merekam langsung atau mengimpor file WAV dari perangkat lain. Untuk hasil lebih bersih, rekam di ruangan tenang lalu impor WAV. Tombol persiapan menormalkan format menjadi WAV mono PCM 16-bit 22.05 kHz secara offline.", style = MaterialTheme.typography.bodyMedium)
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(value = profileName, onValueChange = { profileName = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Nama profil suara") }, singleLine = true)
-                if (!isRecording) {
-                    Button(onClick = {
-                        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                            onStartRecording(profileName)
-                        } else microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
-                    }, modifier = Modifier.fillMaxWidth()) { Text("Mulai Rekam") }
+                    }
+                if (speechEngine == SpeechEngine.SYSTEM) {
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("Suara sistem", style = MaterialTheme.typography.titleMedium)
+                            Text(selectedVoice?.name ?: "Suara default perangkat")
+                            if (voices.isNotEmpty()) {
+                                TextButton(onClick = { showVoiceOptions = !showVoiceOptions }) { Text(if (showVoiceOptions) "Tutup pilihan suara" else "Pilih suara Indonesia (${voices.size})") }
+                                if (showVoiceOptions) voices.forEach { voice ->
+                                    TextButton(onClick = { onVoiceSelected(voice); showVoiceOptions = false }) { Text(voice.name + if (voice.isNetworkConnectionRequired) " · online" else " · offline") }
+                                }
+                            } else Text("Daftar suara Indonesia mengikuti engine TTS yang terpasang di Android.", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+                    if (speechEngine != SpeechEngine.CLONE) {
+                        Card(Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                val neural = speechEngine.persona != null
+                                if (neural) {
+                                    Text("Preset", style = MaterialTheme.typography.titleMedium)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        PRESETS.forEach { preset ->
+                                            OutlinedButton(onClick = {
+                                                rate = preset.rate; pause = preset.pause; volume = preset.volume
+                                                noise = preset.noise; noiseW = preset.noiseW
+                                            }) { Text(preset.label) }
+                                        }
+                                    }
+                                }
+                                Text("Kecepatan: ${"%.2f".format(rate)}x")
+                                Slider(value = rate, onValueChange = { rate = it }, valueRange = 0.6f..1.4f)
+                                if (neural) {
+                                    Text("Jeda antar kalimat: ${"%.2f".format(pause)} detik")
+                                    Slider(value = pause, onValueChange = { pause = it }, valueRange = 0f..1.2f)
+                                    Text("Volume: ${(volume * 100).toInt()}%")
+                                    Slider(value = volume, onValueChange = { volume = it }, valueRange = 0.2f..1.0f)
+                                    Text("Variasi nada: ${"%.2f".format(noise)}")
+                                    Slider(value = noise, onValueChange = { noise = it }, valueRange = 0.1f..1.0f)
+                                    Text("Variasi tempo: ${"%.2f".format(noiseW)}")
+                                    Slider(value = noiseW, onValueChange = { noiseW = it }, valueRange = 0.1f..1.0f)
+                                } else {
+                                    Text("Pitch: ${"%.2f".format(pitch)}x")
+                                    Slider(value = pitch, onValueChange = { pitch = it }, valueRange = 0.7f..1.3f)
+                                }
+                            }
+                        }
+                    }
+                    if (speechEngine.persona != null) {
+                        OutlinedTextField(
+                            value = dictionary,
+                            onValueChange = { dictionary = it; PronunciationStore.save(context, it) },
+                            modifier = Modifier.fillMaxWidth(),
+                            label = { Text("Kamus pelafalan (kata=ucapan)") },
+                            minLines = 3,
+                            maxLines = 8
+                        )
+                    }
+                } else if (tab == 1) {
+                Text("Suara Pribadi", style = MaterialTheme.typography.titleLarge)
+                Text("Kamu bisa merekam langsung atau mengimpor file WAV dari perangkat lain. Untuk hasil lebih bersih, rekam di ruangan tenang lalu impor WAV. Tombol persiapan menormalkan format menjadi WAV mono PCM 16-bit 22.05 kHz secara offline.", style = MaterialTheme.typography.bodyMedium)
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(value = profileName, onValueChange = { profileName = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Nama profil suara") }, singleLine = true)
+                        if (!isRecording) {
+                            Button(onClick = {
+                                if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                                    onStartRecording(profileName)
+                                } else microphonePermission.launch(Manifest.permission.RECORD_AUDIO)
+                            }, modifier = Modifier.fillMaxWidth()) { Text("Mulai Rekam") }
+                        } else {
+                            Text("● MEREKAM", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.titleMedium)
+                            Button(onClick = { onStopRecording(profileName) }, modifier = Modifier.fillMaxWidth()) { Text("Selesai & Simpan") }
+                        }
+                        OutlinedButton(onClick = { wavPicker.launch(arrayOf("audio/wav", "audio/x-wav", "audio/vnd.wave")) }, modifier = Modifier.fillMaxWidth(), enabled = !isRecording) { Text("Impor file WAV") }
+                        Text(recordingMessage, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                Text("Koleksi suara (${personalVoices.size})", style = MaterialTheme.typography.titleMedium)
+                if (personalVoices.isEmpty()) {
+                    Text("Belum ada rekaman. Buat profil pertama melalui tombol Mulai Rekam.", style = MaterialTheme.typography.bodySmall)
+                } else personalVoices.forEach { profile ->
+                    Card(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(profile.name, style = MaterialTheme.typography.titleMedium)
+                            Text("Sumber · ${profile.file.extension.uppercase(Locale.ROOT)} · ${(profile.file.length() / 1024).coerceAtLeast(1)} KB", style = MaterialTheme.typography.bodySmall)
+                            val preparedFile = File(profile.file.parentFile, profile.file.nameWithoutExtension + "_prepared_22050.wav")
+                            if (preparedFile.exists()) Text("Sampel siap · WAV mono PCM 16-bit · 22.05 kHz · ${(preparedFile.length() / 1024).coerceAtLeast(1)} KB", style = MaterialTheme.typography.bodySmall)
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                if (playingFile == profile.file.absolutePath) OutlinedButton(onClick = onStopPersonalPlayback) { Text("Hentikan") }
+                                else Button(onClick = { onPlayPersonalVoice(profile.file) }) { Text("Dengarkan") }
+                                TextButton(onClick = { onDeletePersonalVoice(profile.file) }) { Text("Hapus") }
+                            }
+                            OutlinedButton(
+                                onClick = { onPrepareVoiceSample(profile.file) },
+                                enabled = preparingSample == null
+                            ) { Text(if (preparedFile.exists()) "Buat ulang WAV" else "Siapkan sampel") }
+                            samplePreparationStatus[profile.file.absolutePath]?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                        }
+                    }
+                }
+
                 } else {
-                    Text("● MEREKAM", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.titleMedium)
-                    Button(onClick = { onStopRecording(profileName) }, modifier = Modifier.fillMaxWidth()) { Text("Selesai & Simpan") }
-                }
-                OutlinedButton(onClick = { wavPicker.launch(arrayOf("audio/wav", "audio/x-wav", "audio/vnd.wave")) }, modifier = Modifier.fillMaxWidth(), enabled = !isRecording) { Text("Impor file WAV") }
-                Text(recordingMessage, style = MaterialTheme.typography.bodySmall)
-            }
-        }
-        Text("Koleksi suara (${personalVoices.size})", style = MaterialTheme.typography.titleMedium)
-        if (personalVoices.isEmpty()) {
-            Text("Belum ada rekaman. Buat profil pertama melalui tombol Mulai Rekam.", style = MaterialTheme.typography.bodySmall)
-        } else personalVoices.forEach { profile ->
-            Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(profile.name, style = MaterialTheme.typography.titleMedium)
-                    Text("Sumber · ${profile.file.extension.uppercase(Locale.ROOT)} · ${(profile.file.length() / 1024).coerceAtLeast(1)} KB", style = MaterialTheme.typography.bodySmall)
-                    val preparedFile = File(profile.file.parentFile, profile.file.nameWithoutExtension + "_prepared_22050.wav")
-                    if (preparedFile.exists()) Text("Sampel siap · WAV mono PCM 16-bit · 22.05 kHz · ${(preparedFile.length() / 1024).coerceAtLeast(1)} KB", style = MaterialTheme.typography.bodySmall)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (playingFile == profile.file.absolutePath) OutlinedButton(onClick = onStopPersonalPlayback) { Text("Hentikan") }
-                        else Button(onClick = { onPlayPersonalVoice(profile.file) }) { Text("Dengarkan") }
-                        TextButton(onClick = { onDeletePersonalVoice(profile.file) }) { Text("Hapus") }
+                Text("Suara bawaan ArboTTS", style = MaterialTheme.typography.titleLarge)
+                Text("Pasang model Omar dan Nina secara terpisah. Konfigurasi fonem yang cocok sudah disertakan di aplikasi; kamu hanya perlu memilih file ONNX masing-masing.", style = MaterialTheme.typography.bodyMedium)
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Omar · suara pria", style = MaterialTheme.typography.titleMedium)
+                        Text(omarModelStatus, style = MaterialTheme.typography.bodySmall)
+                        Button(onClick = { omarModelPicker.launch(arrayOf("application/octet-stream", "application/onnx", "*/*")) }) { Text("Pasang model Omar (.onnx)") }
                     }
-                    OutlinedButton(
-                        onClick = { onPrepareVoiceSample(profile.file) },
-                        enabled = preparingSample == null
-                    ) { Text(if (preparedFile.exists()) "Buat ulang WAV" else "Siapkan sampel") }
-                    samplePreparationStatus[profile.file.absolutePath]?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                }
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Nina · suara wanita", style = MaterialTheme.typography.titleMedium)
+                        Text(ninaModelStatus, style = MaterialTheme.typography.bodySmall)
+                        Button(onClick = { ninaModelPicker.launch(arrayOf("application/octet-stream", "application/onnx", "*/*")) }) { Text("Pasang model Nina (.onnx)") }
+                    }
+                }
+                    Text("suaraKita 0.8.0", style = MaterialTheme.typography.bodySmall)
                 }
             }
         }
-
-        Divider()
-        Text("Suara bawaan ArboTTS", style = MaterialTheme.typography.titleLarge)
-        Text("Pasang model Omar dan Nina secara terpisah. Konfigurasi fonem yang cocok sudah disertakan di aplikasi; kamu hanya perlu memilih file ONNX masing-masing.", style = MaterialTheme.typography.bodyMedium)
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Omar · suara pria", style = MaterialTheme.typography.titleMedium)
-                Text(omarModelStatus, style = MaterialTheme.typography.bodySmall)
-                Button(onClick = { omarModelPicker.launch(arrayOf("application/octet-stream", "application/onnx", "*/*")) }) { Text("Pasang model Omar (.onnx)") }
+        if (tab == 0) {
+            // PROSES: always visible, visually separate from the settings above.
+            Surface(Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.primaryContainer, tonalElevation = 6.dp) {
+                Column(Modifier.padding(horizontal = 20.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("PROSES", style = MaterialTheme.typography.titleMedium)
+                    val persona = speechEngine.persona
+                    if (speechEngine == SpeechEngine.CLONE) {
+                        Text("Voice cloning belum tersedia.")
+                    } else if (persona == null) {
+                        Text(status, style = MaterialTheme.typography.bodySmall)
+                        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            Button(onClick = { onSpeak(text.trim(), rate, pitch) }, enabled = engineReady && text.isNotBlank()) { Text("Putar") }
+                            OutlinedButton(onClick = onStop, enabled = engineReady) { Text("Hentikan") }
+                        }
+                    } else {
+                        Text(neuralStatus, style = MaterialTheme.typography.bodySmall)
+                        if (neuralBusy) {
+                            LinearProgressIndicator(progress = neuralProgress, modifier = Modifier.fillMaxWidth())
+                            OutlinedButton(onClick = onCancelNeural) { Text("Batal") }
+                        } else {
+                            Button(
+                                onClick = { onGenerateNeural(persona, text.trim(), rate, noise, noiseW) },
+                                enabled = text.isNotBlank(),
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("Buat suara ${persona.displayName}") }
+                        }
+                        if (neuralFile != null) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                if (playingFile == neuralFile.absolutePath) OutlinedButton(onClick = onStopPersonalPlayback) { Text("Hentikan") }
+                                else Button(onClick = onPlayNeural) { Text("Putar hasil") }
+                                OutlinedButton(onClick = { wavSaver.launch(neuralFile.name) }) { Text("Simpan WAV") }
+                            }
+                        }
+                    }
+                }
             }
         }
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Nina · suara wanita", style = MaterialTheme.typography.titleMedium)
-                Text(ninaModelStatus, style = MaterialTheme.typography.bodySmall)
-                Button(onClick = { ninaModelPicker.launch(arrayOf("application/octet-stream", "application/onnx", "*/*")) }) { Text("Pasang model Nina (.onnx)") }
-            }
-        }
-        Text("Pemeriksaan kesiapan sampel", style = MaterialTheme.typography.titleLarge)
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Format referensi cloning", style = MaterialTheme.typography.titleMedium)
-                Text("Persiapan lokal: decode M4A/AAC → mono → resampling 22.05 kHz → WAV PCM 16-bit. Aplikasi menampilkan durasi, peak, RMS, dan saran kualitas dasar.")
-                Text("Sampel disimpan untuk eksperimen voice cloning. Fitur cloning belum tersedia.", style = MaterialTheme.typography.bodySmall)
-            }
-        }
-        Text("suaraKita 0.7.0", style = MaterialTheme.typography.bodySmall)
     }
 }
