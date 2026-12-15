@@ -1,4 +1,6 @@
-import org.gradle.api.tasks.bundling.Zip
+import java.io.File
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 
 plugins {
     id("com.android.application")
@@ -7,20 +9,50 @@ plugins {
 }
 
 val espeakDataOutput = layout.buildDirectory.dir("generated/espeak-ng-data")
-val espeakAssetsOutput = layout.buildDirectory.dir("generated/espeak-assets")
 
-// Register the packaging task before connecting its output to Android assets.
-val packageEspeakNgData = tasks.register<Zip>("packageEspeakNgData") {
-    dependsOn("externalNativeBuildDebug")
-    // CMake already writes <output>/espeak-ng-data. Put its CONTENTS at the zip root,
-    // because the app extracts the zip straight into filesDir/espeak-ng-data.
-    from(espeakDataOutput.map { it.dir("espeak-ng-data") })
-    from("src/main/cpp/third_party/espeak-ng/COPYING") {
-        into("licenses")
-        rename { "eSpeak-NG-GPL-3.0.txt" }
+/** Zips the CONTENTS of espeak-ng-data (plus the GPL text) into one APK asset. */
+abstract class PackageEspeakData : DefaultTask() {
+    @get:InputDirectory
+    abstract val dataDir: DirectoryProperty
+
+    @get:InputFile
+    abstract val license: RegularFileProperty
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun pack() {
+        val root = dataDir.get().asFile
+        val missing = listOf("phondata", "phonindex", "phontab", "intonations", "id_dict")
+            .filterNot { root.resolve(it).isFile }
+        check(missing.isEmpty()) { "Data eSpeak NG belum lengkap di $root: $missing" }
+
+        val archive = outputDir.get().asFile.resolve("espeak-ng-data.zip")
+        ZipOutputStream(archive.outputStream().buffered()).use { zip ->
+            fun add(name: String, file: File) {
+                zip.putNextEntry(ZipEntry(name))
+                file.inputStream().use { it.copyTo(zip) }
+                zip.closeEntry()
+            }
+            root.walkTopDown().filter { it.isFile }.forEach { add(it.relativeTo(root).invariantSeparatorsPath, it) }
+            add("licenses/eSpeak-NG-GPL-3.0.txt", license.get().asFile)
+        }
     }
-    archiveFileName.set("espeak-ng-data.zip")
-    destinationDirectory.set(espeakAssetsOutput)
+}
+
+// Official AGP API: the generated folder is registered as an asset source of each
+// variant, so the zip is guaranteed to be built and merged into the APK.
+androidComponents {
+    onVariants { variant ->
+        val suffix = variant.name.replaceFirstChar { it.uppercase() }
+        val pack = tasks.register<PackageEspeakData>("package${suffix}EspeakData") {
+            dependsOn("externalNativeBuild$suffix")
+            dataDir.set(espeakDataOutput.map { it.dir("espeak-ng-data") })
+            license.set(layout.projectDirectory.file("src/main/cpp/third_party/espeak-ng/COPYING"))
+        }
+        variant.sources.assets?.addGeneratedSourceDirectory(pack, PackageEspeakData::outputDir)
+    }
 }
 
 android {
@@ -51,12 +83,6 @@ android {
             version = "3.22.1"
         }
     }
-
-    // Use a task-backed Provider, not a plain generated-directory path.
-    // This exposes the producer dependency to Gradle/AGP asset merging.
-    sourceSets.getByName("main").assets.srcDir(
-        packageEspeakNgData.map { it.archiveFile.get().asFile.parentFile }
-    )
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
