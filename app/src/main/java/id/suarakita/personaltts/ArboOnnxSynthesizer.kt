@@ -58,8 +58,8 @@ object ArboOnnxSynthesizer {
 
         val tokens = LongArray(phonemeIds.size) { phonemeIds[it].toLong() }
         val idsTensor = OnnxTensor.createTensor(environment, arrayOf(tokens))
-        val lengthTensor = OnnxTensor.createTensor(environment, arrayOf(longArrayOf(tokens.size.toLong())))
-        val scalesTensor = OnnxTensor.createTensor(environment, arrayOf(floatArrayOf(noiseScale, lengthScale, noiseW)))
+        val lengthTensor = OnnxTensor.createTensor(environment, longArrayOf(tokens.size.toLong()))
+        val scalesTensor = OnnxTensor.createTensor(environment, floatArrayOf(noiseScale, lengthScale, noiseW))
         val result = try {
             loadedModel.session.run(mapOf(
                 "input" to idsTensor,
