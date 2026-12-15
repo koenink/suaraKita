@@ -165,7 +165,9 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                         neuralBusy = neuralBusy,
                         neuralStatus = neuralStatus,
                         neuralFile = neuralFile,
-                        onGenerateNeural = { persona, text, rate -> generateNeural(persona, text, rate) },
+                        onGenerateNeural = { persona, text, rate, noise, noiseW ->
+                            generateNeural(persona, text, rate, noise, noiseW)
+                        },
                         onPlayNeural = { playNeural() },
                         onExportNeural = { uri -> exportNeural(uri) },
                         onSpeak = { text, rate, pitch ->
@@ -380,7 +382,13 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         }.start()
     }
 
-    private fun generateNeural(persona: ArboModelManager.Persona, text: String, rate: Float) {
+    private fun generateNeural(
+        persona: ArboModelManager.Persona,
+        text: String,
+        rate: Float,
+        noise: Float,
+        noiseW: Float
+    ) {
         if (neuralBusy) return
         stopPersonalPlayback()
         tts?.stop()
@@ -394,7 +402,10 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             val result = runCatching {
                 previous?.delete()
                 val output = File(appContext.cacheDir, "neural-${persona.key}-${System.currentTimeMillis()}.wav")
-                ArboTtsEngine.synthesize(appContext, persona, text, output, lengthScale = 1f / rate)
+                ArboTtsEngine.synthesize(
+                    appContext, persona, text, output,
+                    noiseScale = noise, lengthScale = 1f / rate, noiseW = noiseW
+                )
             }
             runOnUiThread {
                 neuralBusy = false
@@ -493,7 +504,7 @@ private fun PersonalTtsScreen(
     neuralBusy: Boolean,
     neuralStatus: String,
     neuralFile: File?,
-    onGenerateNeural: (ArboModelManager.Persona, String, Float) -> Unit,
+    onGenerateNeural: (ArboModelManager.Persona, String, Float, Float, Float) -> Unit,
     onPlayNeural: () -> Unit,
     onExportNeural: (Uri) -> Unit,
     onStop: () -> Unit,
@@ -520,6 +531,8 @@ private fun PersonalTtsScreen(
     var showVoiceOptions by remember { mutableStateOf(false) }
     var profileName by remember { mutableStateOf("Suara Saya") }
     val context = LocalContext.current
+    var noise by remember { mutableFloatStateOf(0.667f) }
+    var noiseW by remember { mutableFloatStateOf(0.8f) }
     var speechEngine by remember { mutableStateOf(SpeechEngine.SYSTEM) }
     val wavSaver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/wav")) { uri ->
         if (uri != null) onExportNeural(uri)
@@ -587,6 +600,11 @@ private fun PersonalTtsScreen(
                     if (speechEngine == SpeechEngine.SYSTEM) {
                         Text("Pitch: ${"%.2f".format(pitch)}x")
                         Slider(value = pitch, onValueChange = { pitch = it }, valueRange = 0.7f..1.3f)
+                    } else {
+                        Text("Variasi nada: ${"%.2f".format(noise)}")
+                        Slider(value = noise, onValueChange = { noise = it }, valueRange = 0.1f..1.0f)
+                        Text("Variasi tempo: ${"%.2f".format(noiseW)}")
+                        Slider(value = noiseW, onValueChange = { noiseW = it }, valueRange = 0.1f..1.0f)
                     }
                 }
             }
@@ -599,7 +617,7 @@ private fun PersonalTtsScreen(
             }
         } else if (persona != null) {
             Button(
-                onClick = { onGenerateNeural(persona, text.trim(), rate) },
+                onClick = { onGenerateNeural(persona, text.trim(), rate, noise, noiseW) },
                 enabled = !neuralBusy && text.isNotBlank()
             ) { Text(if (neuralBusy) "Memproses…" else "Buat suara ${persona.displayName}") }
         }
