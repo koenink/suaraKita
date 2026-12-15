@@ -19,8 +19,8 @@ object ArboTtsEngine {
         noiseW: Float = 0.8f
     ): File {
         // Short chunks keep each ONNX run, and its memory use, small.
-        val chunks = splitTextForSpeech(text, 250)
-            .filter { chunk -> chunk.any { it.isLetterOrDigit() } }
+        val chunks = splitSentences(text)
+            .flatMap { splitTextForSpeech(it, 220) }
         require(chunks.isNotEmpty()) { "Naskah masih kosong." }
         var sampleRate = 0
         val parts = ArrayList<FloatArray>()
