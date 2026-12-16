@@ -46,8 +46,27 @@ class StyleEffectsTest {
     }
 
     @Test fun styleNamesSkipAliases() = assertEquals(
-        listOf("pelan", "cepat", "lembut", "seram", "berbisik", "teriak"), styleNames(DEFAULT_STYLES)
+        listOf("pelan", "cepat", "lembut", "seram", "berbisik", "teriak", "bimo", "danu", "dimas", "maya", "sita", "arba"),
+        styleNames(DEFAULT_STYLES)
     )
+
+    @Test fun semitoneBecomesPitchFactor() =
+        assertEquals(Math.pow(2.0, -1.5 / 12).toFloat(), parseStyles(DEFAULT_STYLES).getValue("bimo").pitch, 1e-4f)
+
+    @Test fun lowpassAttenuatesHighFrequencies() {
+        val rate = 22050
+        val high = FloatArray(4000) { sin(2 * PI * 8000 * it / rate).toFloat() }
+        val out = applyStyle(high, Style(lowpass = 3000f), 1f, rate)
+        assertTrue(out.takeLast(1000).maxOf { abs(it) } < 0.3f)
+    }
+
+    @Test fun combineMultipliesAndKeepsEffect() {
+        val merged = combine(Style(pitch = 0.9f, lowpass = 5500f), Style(rate = 0.8f, effect = Effect.WHISPER, smooth = 8))
+        assertEquals(0.8f, merged.rate, 1e-6f)
+        assertEquals(0.9f, merged.pitch, 1e-6f)
+        assertEquals(Effect.WHISPER, merged.effect)
+        assertEquals(5500f, merged.lowpass, 1e-6f)
+    }
 
     @Test fun resampleShortens() = assertEquals(500, resample(FloatArray(1000), 2f).size)
 }

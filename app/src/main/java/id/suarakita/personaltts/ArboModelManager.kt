@@ -12,9 +12,14 @@ import org.json.JSONObject
 
 /** Installs and validates an ArboTTS v2 persona model with its matching frontend config. */
 object ArboModelManager {
-    enum class Persona(val key: String, val displayName: String, val configAsset: String) {
-        OMAR("omar", "Omar", "arbotts_v2_omar_fp32.onnx.json"),
-        NINA("nina", "Nina", "arbotts_v2_nina_fp32.onnx.json")
+    class Persona(val key: String, val displayName: String, val configAsset: String? = null) {
+        override fun equals(other: Any?) = other is Persona && other.key == key
+        override fun hashCode() = key.hashCode()
+
+        companion object {
+            val OMAR = Persona("omar", "Omar", "arbotts_v2_omar_fp32.onnx.json")
+            val NINA = Persona("nina", "Nina", "arbotts_v2_nina_fp32.onnx.json")
+        }
     }
 
     private fun directory(context: Context, persona: Persona) = File(context.filesDir, "arbotts/${persona.key}").apply { mkdirs() }
@@ -49,7 +54,7 @@ object ArboModelManager {
         }
 
         val configFile = File(dir, "config.json")
-        context.assets.open("arbotts/${persona.configAsset}").use { input ->
+        context.assets.open("arbotts/${requireNotNull(persona.configAsset)}").use { input ->
             FileOutputStream(configFile).use { output -> input.copyTo(output) }
         }
         val config = JSONObject(configFile.readText(Charsets.UTF_8))
@@ -80,5 +85,88 @@ object ArboModelManager {
         if (finalModel.exists()) finalModel.delete()
         require(temporary.renameTo(finalModel)) { "Model tervalidasi tetapi gagal disimpan." }
         return "Berhasil dipasang dan divalidasi · ${persona.displayName} · ${finalModel.length() / 1024 / 1024} MB. Input: ${inputs.joinToString()}; output: ${outputs.joinToString()}."
+    }
+
+    /**
+     * Adds any Indonesian-phoneme VITS/Piper model with ArboTTS-style inputs
+     * (input, input_lengths, scales) from an .onnx file and its .json config.
+     */
+    fun installCustom(context: Context, onnxUri: Uri, configUri: Uri): Persona {
+        fun name(uri: Uri) = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+            if (it.moveToFirst()) it.getString(0) else null
+        }
+        val onnxName = name(onnxUri) ?: "model.onnx"
+        require(onnxName.endsWith(".onnx", ignoreCase = true)) { "File pertama '$onnxName' bukan .onnx." }
+        val label = onnxName.dropLast(5).replace(Regex("[_-]+"), " ").trim()
+        val key = "custom-" + onnxName.dropLast(5).lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]+"), "-").trim('-').take(32)
+        require(key.length > 7) { "Nama file model tidak valid." }
+        val dir = File(context.filesDir, "arbotts/$key").apply { mkdirs() }
+        val modelPart = File(dir, "model.onnx.part")
+        val configPart = File(dir, "config.json.part")
+        try {
+            context.contentResolver.openInputStream(onnxUri).use { input ->
+                requireNotNull(input) { "File model tidak dapat dibaca." }
+                FileOutputStream(modelPart).use { input.copyTo(it) }
+            }
+            context.contentResolver.openInputStream(configUri).use { input ->
+                requireNotNull(input) { "File konfigurasi tidak dapat dibaca." }
+                FileOutputStream(configPart).use { input.copyTo(it) }
+            }
+            require(modelPart.length() > 1024 * 1024) { "Ukuran model hanya ${modelPart.length() / 1024} KB; kemungkinan bukan model suara." }
+            val config = try { JSONObject(configPart.readText(Charsets.UTF_8)) } catch (e: Exception) {
+                throw IllegalArgumentException("File kedua bukan konfigurasi JSON yang valid.")
+            }
+            val rate = config.optJSONObject("audio")?.optInt("sample_rate", 0) ?: 0
+            require(rate in 8000..48000) { "Konfigurasi tidak memuat audio.sample_rate." }
+            require(config.optJSONObject("espeak")?.optString("voice") == "id") {
+                "Hanya model berfonem Indonesia (espeak voice \"id\") yang didukung."
+            }
+            require((config.optJSONObject("phoneme_id_map")?.length() ?: 0) >= 20) { "Peta fonem (phoneme_id_map) tidak ada atau terlalu kecil." }
+            val environment = OrtEnvironment.getEnvironment()
+            val options = OrtSession.SessionOptions()
+            val session = try { environment.createSession(modelPart.absolutePath, options) } finally { options.close() }
+            val inputs: Set<String>
+            val outputs: Set<String>
+            try { inputs = session.inputNames.toSet(); outputs = session.outputNames.toSet() } finally { session.close() }
+            require(inputs.containsAll(setOf("input", "input_lengths", "scales")) && outputs.contains("output")) {
+                "Graph ONNX tidak cocok. Input: ${inputs.joinToString()}; output: ${outputs.joinToString()}"
+            }
+            require("sid" !in inputs) { "Model multi-speaker (input sid) belum didukung." }
+            ArboOnnxSynthesizer.release()
+            File(dir, "model.onnx").delete()
+            File(dir, "config.json").delete()
+            require(modelPart.renameTo(File(dir, "model.onnx")) && configPart.renameTo(File(dir, "config.json"))) { "Gagal menyimpan model." }
+        } catch (e: Throwable) {
+            modelPart.delete(); configPart.delete()
+            if (!File(dir, "model.onnx").exists()) dir.deleteRecursively()
+            throw e
+        }
+        val persona = Persona(key, label)
+        CustomVoices.add(context, persona)
+        return persona
+    }
+}
+
+/** Voices added by the user, remembered in SharedPreferences. */
+internal object CustomVoices {
+    private fun prefs(context: Context) = context.getSharedPreferences("custom_voices", Context.MODE_PRIVATE)
+
+    fun load(context: Context): List<ArboModelManager.Persona> = runCatching {
+        val array = org.json.JSONArray(prefs(context).getString("list", "[]"))
+        (0 until array.length()).map { ArboModelManager.Persona(array.getJSONObject(it).getString("key"), array.getJSONObject(it).getString("name")) }
+            .filter { File(context.filesDir, "arbotts/${it.key}/model.onnx").exists() }
+    }.getOrDefault(emptyList())
+
+    private fun save(context: Context, list: List<ArboModelManager.Persona>) {
+        val array = org.json.JSONArray()
+        list.forEach { array.put(JSONObject().put("key", it.key).put("name", it.displayName)) }
+        prefs(context).edit().putString("list", array.toString()).apply()
+    }
+
+    fun add(context: Context, persona: ArboModelManager.Persona) = save(context, load(context).filter { it.key != persona.key } + persona)
+
+    fun remove(context: Context, persona: ArboModelManager.Persona) {
+        File(context.filesDir, "arbotts/${persona.key}").deleteRecursively()
+        save(context, load(context).filter { it.key != persona.key })
     }
 }

@@ -24,6 +24,8 @@ object ArboTtsEngine {
     ): File {
         val dictionary = parseDictionary(PronunciationStore.load(context))
         val styles = parseStyles(StyleStore.load(context))
+        val baseName = appSettings(context).getString("baseStyle", "normal") ?: "normal"
+        val base = if (baseName != "normal") styles[baseName] else null
         val plan = parseStyled(text, styles).flatMap { (styleName, segment) ->
             splitSentences(normalizeText(segment, dictionary))
                 .flatMap { splitTextForSpeech(it, 220) }
@@ -40,7 +42,8 @@ object ArboTtsEngine {
         plan.forEachIndexed { index, (styleName, chunk) ->
             if (shouldCancel()) throw CancellationException()
             onProgress(index + 1, plan.size)
-            val style = styles.getValue(styleName)
+            val tagStyle = styles.getValue(styleName)
+            val style = if (base != null) combine(base, tagStyle) else tagStyle
             val pitch = style.pitch * userPitch
             val tokenIds = EspeakNgFrontend.textToPhonemeIds(context, persona, chunk)
             // The pitch factor is compensated in length: resampling shortens by that factor.
@@ -56,7 +59,7 @@ object ArboTtsEngine {
                 parts.add(pause)
                 cursor += pause.size
             }
-            val styled = applyStyle(audio.samples, style, pitch)
+            val styled = applyStyle(audio.samples, style, pitch, audio.sampleRate)
             cues.add(Triple(cursor, cursor + styled.size, chunk))
             cursor += styled.size
             parts.add(styled)
@@ -69,6 +72,8 @@ object ArboTtsEngine {
         }
         if (shouldCancel()) throw CancellationException()
         for (i in samples.indices) samples[i] *= volume
+        val peak = samples.maxOfOrNull { kotlin.math.abs(it) } ?: 0f
+        if (peak > 0.95f) for (i in samples.indices) samples[i] *= 0.95f / peak
         ArboOnnxSynthesizer.writePcm16Wav(destination, samples, sampleRate)
         File(destination.parentFile, destination.nameWithoutExtension + ".srt").writeText(buildSrt(cues, sampleRate))
         return destination

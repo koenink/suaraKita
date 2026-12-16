@@ -4,6 +4,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
+import kotlin.math.pow
 import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.math.tanh
@@ -23,11 +24,14 @@ internal class Style(
     val noiseW: Float? = null,
     val effect: Effect = Effect.NONE,
     val smooth: Int = 3,
-    val drive: Float = 1.8f
+    val drive: Float = 1.8f,
+    val lowpass: Float = 0f,
+    val presence: Float = 0f,
+    val presenceGain: Float = 0.25f
 )
 
 internal const val DEFAULT_STYLES = """# Satu baris satu gaya. Tanda # = catatan.
-# nama: rate=1 volume=1 pitch=1 noise=0.667 noiseW=0.8 effect=none|whisper|shout smooth=3 drive=1.8
+# nama: rate=1 volume=1 pitch=1 semitone=0 noise=0.667 noiseW=0.8 effect=none|whisper|shout smooth=3 drive=1.8 lowpass=5500 presence=3500 presencegain=0.25
 # alias: nama2 = nama
 pelan: rate=0.8 volume=0.85
 cepat: rate=1.25
@@ -35,6 +39,13 @@ lembut: rate=0.8 volume=0.5 noise=0.4 noiseW=0.5
 seram: rate=0.85 volume=0.8 noise=0.4 effect=whisper smooth=3
 berbisik: rate=0.85 volume=0.5 noise=0.4 effect=whisper smooth=8
 teriak: rate=1.1 pitch=1.12 noise=0.5 effect=shout drive=1.8
+# Karakter dari resep ArboTTS, dibuat untuk suara pria (mis. Omar):
+bimo: semitone=-1.5 lowpass=5500
+danu: semitone=-0.7 lowpass=6000
+dimas: semitone=1.0
+maya: semitone=-1.4 lowpass=5500
+sita: semitone=1.2 presence=3500 presencegain=0.25
+arba: semitone=-0.8 presence=3500 presencegain=0.25
 asmr = lembut
 bisik = berbisik
 keras = teriak"""
@@ -57,12 +68,15 @@ internal fun parseStyles(text: String): Map<String, Style> {
             styles[name] = Style(
                 rate = (number("rate") ?: 1f).coerceIn(0.4f, 2.5f),
                 volume = (number("volume") ?: 1f).coerceIn(0.05f, 1.5f),
-                pitch = (number("pitch") ?: 1f).coerceIn(0.7f, 1.5f),
+                pitch = ((number("pitch") ?: 1f) * 2f.pow((number("semitone") ?: 0f) / 12f)).coerceIn(0.7f, 1.5f),
                 noise = number("noise")?.coerceIn(0.05f, 1.2f),
                 noiseW = number("noisew")?.coerceIn(0.05f, 1.2f),
                 effect = when (args["effect"]?.lowercase()) { "whisper" -> Effect.WHISPER; "shout" -> Effect.SHOUT; else -> Effect.NONE },
                 smooth = (number("smooth") ?: 3f).toInt().coerceIn(1, 20),
-                drive = (number("drive") ?: 1.8f).coerceIn(0.5f, 6f)
+                drive = (number("drive") ?: 1.8f).coerceIn(0.5f, 6f),
+                lowpass = (number("lowpass") ?: 0f).coerceIn(0f, 20000f),
+                presence = (number("presence") ?: 0f).coerceIn(0f, 20000f),
+                presenceGain = (number("presencegain") ?: 0.25f).coerceIn(0f, 2f)
             )
         } else if ('=' in line) {
             aliases[line.substringBefore('=').trim().lowercase()] = line.substringAfter('=').trim().lowercase()
@@ -103,15 +117,57 @@ internal fun stripStyleTags(input: String, styles: Map<String, Style>): String =
 
 private fun rms(x: FloatArray): Float = sqrt(x.fold(0.0) { acc, v -> acc + v * v } .toFloat() / max(1, x.size))
 
-internal fun applyStyle(samples: FloatArray, style: Style, pitch: Float = style.pitch): FloatArray {
+/** A base style (character) plus a tag style on top: speeds and pitches multiply, the tag's effect wins. */
+internal fun combine(base: Style, tag: Style): Style {
+    val effect = tag.effect != Effect.NONE
+    return Style(
+        rate = base.rate * tag.rate, volume = base.volume * tag.volume, pitch = base.pitch * tag.pitch,
+        noise = tag.noise ?: base.noise, noiseW = tag.noiseW ?: base.noiseW,
+        effect = if (effect) tag.effect else base.effect,
+        smooth = if (effect) tag.smooth else base.smooth,
+        drive = if (effect) tag.drive else base.drive,
+        lowpass = if (tag.lowpass > 0f) tag.lowpass else base.lowpass,
+        presence = if (tag.presence > 0f) tag.presence else base.presence,
+        presenceGain = if (tag.presence > 0f) tag.presenceGain else base.presenceGain
+    )
+}
+
+internal fun applyStyle(samples: FloatArray, style: Style, pitch: Float = style.pitch, sampleRate: Int = 22050): FloatArray {
     var x = if (pitch != 1f) resample(samples, pitch) else samples
     x = when (style.effect) {
         Effect.WHISPER -> whisper(x, style.smooth)
         Effect.SHOUT -> shout(x, style.drive)
         Effect.NONE -> x
     }
+    if (style.lowpass > 0f) x = biquad(x, true, style.lowpass, sampleRate)
+    if (style.presence > 0f) {
+        val high = biquad(x, false, style.presence, sampleRate)
+        x = FloatArray(x.size) { x[it] + high[it] * style.presenceGain }
+    }
     for (i in x.indices) x[i] *= style.volume
     return x
+}
+
+/** Second-order Butterworth low-pass or high-pass. */
+internal fun biquad(x: FloatArray, lowPass: Boolean, cutoff: Float, sampleRate: Int): FloatArray {
+    if (cutoff <= 0f || cutoff >= sampleRate / 2f) return x
+    val w0 = 2.0 * PI * cutoff / sampleRate
+    val c = cos(w0)
+    val alpha = sin(w0) / (2.0 * 0.70710678)
+    val a0 = 1 + alpha
+    val b0 = (if (lowPass) 1 - c else 1 + c) / 2 / a0
+    val b1 = (if (lowPass) 1 - c else -(1 + c)) / a0
+    val a1 = -2 * c / a0
+    val a2 = (1 - alpha) / a0
+    val y = FloatArray(x.size)
+    var x1 = 0.0; var x2 = 0.0; var y1 = 0.0; var y2 = 0.0
+    for (i in x.indices) {
+        val xi = x[i].toDouble()
+        val yi = b0 * xi + b1 * x1 + b0 * x2 - a1 * y1 - a2 * y2
+        x2 = x1; x1 = xi; y2 = y1; y1 = yi
+        y[i] = yi.toFloat()
+    }
+    return y
 }
 
 /** Plays faster by [factor]: higher pitch, shorter. The engine compensates with lengthScale. */

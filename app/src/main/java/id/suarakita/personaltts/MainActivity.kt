@@ -122,11 +122,18 @@ internal fun splitTextForSpeech(input: String, maxChunkLength: Int = 1800): List
 
 private data class VoiceProfile(val name: String, val file: File)
 
-private enum class SpeechEngine(val label: String, val persona: ArboModelManager.Persona?) {
-    SYSTEM("Sistem Android", null),
-    OMAR("Omar · neural pria", ArboModelManager.Persona.OMAR),
-    NINA("Nina · neural wanita", ArboModelManager.Persona.NINA),
-    CLONE("Suara rekaman (voice cloning)", null)
+private class SpeechEngine(val id: String, val label: String, val persona: ArboModelManager.Persona?) {
+    override fun equals(other: Any?) = other is SpeechEngine && other.id == id
+    override fun hashCode() = id.hashCode()
+
+    companion object {
+        val SYSTEM = SpeechEngine("SYSTEM", "Sistem Android", null)
+        val OMAR = SpeechEngine("OMAR", "Omar · neural pria", ArboModelManager.Persona.OMAR)
+        val NINA = SpeechEngine("NINA", "Nina · neural wanita", ArboModelManager.Persona.NINA)
+        val CLONE = SpeechEngine("CLONE", "Suara rekaman (voice cloning)", null)
+        fun all(custom: List<ArboModelManager.Persona>) =
+            listOf(SYSTEM, OMAR, NINA) + custom.map { SpeechEngine(it.key, "${it.displayName} · model tambahan", it) } + CLONE
+    }
 }
 
 class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
@@ -153,11 +160,14 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var neuralFile by mutableStateOf<File?>(null)
     private var neuralProgress by mutableStateOf(0f)
     private val history = mutableStateListOf<HistoryEntry>()
+    private val customVoices = mutableStateListOf<ArboModelManager.Persona>()
+    private var customVoiceStatus by mutableStateOf("")
     private val cancelNeural = java.util.concurrent.atomic.AtomicBoolean(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         history.addAll(HistoryStore.list(this))
+        customVoices.addAll(CustomVoices.load(this))
         refreshPersonalVoices()
         refreshArboModels()
         tts = TextToSpeech(this, this)
@@ -183,6 +193,10 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                             generateNeural(persona, text, rate, noise, noiseW, perLine)
                         },
                         onPlayNeural = { playNeural() },
+                        customVoices = customVoices,
+                        customVoiceStatus = customVoiceStatus,
+                        onInstallCustomVoice = { onnx, config -> installCustomVoice(onnx, config) },
+                        onDeleteCustomVoice = { persona -> deleteCustomVoice(persona) },
                         history = history,
                         onHistoryAction = { entry, action, uri -> historyAction(entry, action, uri) },
                         neuralProgress = neuralProgress,
@@ -419,7 +433,18 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         cancelNeural.set(false)
         neuralStatus = "Membuat suara ${persona.displayName}…"
         val appContext = applicationContext
-        val items = if (perLine) text.lines().filter { line -> line.any { it.isLetterOrDigit() } } else listOf(text)
+        class Item(val title: String, val spoken: String, val shown: String)
+        val script = parseScript(text)
+        val knownStyles = parseStyles(StyleStore.load(appContext))
+        val emotions = parseEmotionMap(StyleStore.loadEmotions(appContext))
+        val items: List<Item> = when {
+            script.isNotEmpty() -> script.map { block ->
+                val style = styleForEmotion(block.emotion, emotions)?.takeIf { it != "normal" && it in knownStyles }
+                Item(block.label, if (style != null) "[$style] ${block.text}" else block.text, "${block.label} · ${block.text}")
+            }
+            perLine -> text.lines().filter { line -> line.any { it.isLetterOrDigit() } }.map { Item("", it, it) }
+            else -> listOf(Item("", text, text))
+        }
         Thread {
             var saved = 0
             var last: File? = null
@@ -429,17 +454,17 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     val id = System.currentTimeMillis() + index
                     val output = HistoryStore.wavFile(appContext, id)
                     ArboTtsEngine.synthesize(
-                        appContext, persona, item, output,
+                        appContext, persona, item.spoken, output,
                         noiseScale = noise, lengthScale = 1f / rate, noiseW = noiseW,
                         shouldCancel = { cancelNeural.get() },
                         onProgress = { done, total ->
                             runOnUiThread {
                                 neuralProgress = (index + (done - 1f) / total) / items.size
-                                if (!cancelNeural.get()) neuralStatus = "File ${index + 1}/${items.size} · kalimat $done dari $total…"
+                                if (!cancelNeural.get()) neuralStatus = "File ${index + 1}/${items.size} ${item.title} · kalimat $done dari $total…"
                             }
                         }
                     )
-                    val entry = HistoryEntry(id, System.currentTimeMillis(), persona.displayName, item.trim(), HistoryStore.durationSeconds(output))
+                    val entry = HistoryEntry(id, System.currentTimeMillis(), persona.displayName, item.shown.trim(), HistoryStore.durationSeconds(output))
                     runOnUiThread { history.clear(); history.addAll(HistoryStore.add(appContext, entry)) }
                     saved++
                     last = output
@@ -549,6 +574,28 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         }.start()
     }
 
+    private fun installCustomVoice(onnx: Uri, config: Uri) {
+        customVoiceStatus = "Menyalin dan memvalidasi model…"
+        val appContext = applicationContext
+        Thread {
+            val result = runCatching { ArboModelManager.installCustom(appContext, onnx, config) }
+            runOnUiThread {
+                result.onSuccess { voice ->
+                    customVoices.removeAll { it.key == voice.key }
+                    customVoices.add(voice)
+                    customVoiceStatus = "${voice.displayName} berhasil ditambahkan. Pilih di tab Buat Suara."
+                }.onFailure { customVoiceStatus = "Gagal: ${it.message ?: it.javaClass.simpleName}" }
+            }
+        }.start()
+    }
+
+    private fun deleteCustomVoice(voice: ArboModelManager.Persona) {
+        ArboOnnxSynthesizer.release()
+        CustomVoices.remove(this, voice)
+        customVoices.removeAll { it.key == voice.key }
+        customVoiceStatus = "${voice.displayName} dihapus."
+    }
+
     private fun refreshArboModels() {
         omarModelStatus = ArboModelManager.status(this, ArboModelManager.Persona.OMAR)
         ninaModelStatus = ArboModelManager.status(this, ArboModelManager.Persona.NINA)
@@ -598,6 +645,10 @@ private fun PersonalTtsScreen(
     neuralFile: File?,
     onGenerateNeural: (ArboModelManager.Persona, String, Float, Float, Float, Boolean) -> Unit,
     onPlayNeural: () -> Unit,
+    customVoices: List<ArboModelManager.Persona>,
+    customVoiceStatus: String,
+    onInstallCustomVoice: (Uri, Uri) -> Unit,
+    onDeleteCustomVoice: (ArboModelManager.Persona) -> Unit,
     history: List<HistoryEntry>,
     onHistoryAction: (HistoryEntry, String, Uri?) -> Unit,
     neuralProgress: Float,
@@ -634,16 +685,30 @@ private fun PersonalTtsScreen(
     var profileName by remember { mutableStateOf("Suara Saya") }
     var noise by remember { mutableFloatStateOf(prefs.getFloat("noise", 0.667f)) }
     var noiseW by remember { mutableFloatStateOf(prefs.getFloat("noiseW", 0.8f)) }
+    var baseStyle by remember { mutableStateOf(prefs.getString("baseStyle", "normal") ?: "normal") }
+    var emotionText by remember { mutableStateOf(StyleStore.loadEmotions(context)) }
+    var pendingOnnx by remember { mutableStateOf<Uri?>(null) }
+    val customConfigPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val onnx = pendingOnnx
+        pendingOnnx = null
+        if (uri != null && onnx != null) onInstallCustomVoice(onnx, uri)
+    }
+    val customOnnxPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            pendingOnnx = uri
+            customConfigPicker.launch(arrayOf("application/json", "text/plain", "*/*"))
+        }
+    }
     var styleText by remember { mutableStateOf(StyleStore.load(context)) }
     val styleMap = remember(styleText) { parseStyles(styleText) }
     var dictionary by remember { mutableStateOf(PronunciationStore.load(context)) }
     var speechEngine by remember {
-        mutableStateOf(SpeechEngine.values().firstOrNull { it.name == prefs.getString("engine", null) } ?: SpeechEngine.SYSTEM)
+        mutableStateOf(SpeechEngine.all(customVoices).firstOrNull { it.id == prefs.getString("engine", null) } ?: SpeechEngine.SYSTEM)
     }
-    LaunchedEffect(text, rate, pitch, pitchSemi, pause, volume, noise, noiseW, speechEngine) {
+    LaunchedEffect(text, rate, pitch, pitchSemi, pause, volume, noise, noiseW, speechEngine, baseStyle) {
         prefs.edit().putString("text", text).putFloat("rate", rate).putFloat("pitch", pitch)
             .putFloat("pause", pause).putFloat("volume", volume).putFloat("noise", noise)
-            .putFloat("noiseW", noiseW).putFloat("pitchSemi", pitchSemi).putString("engine", speechEngine.name).apply()
+            .putFloat("noiseW", noiseW).putFloat("pitchSemi", pitchSemi).putString("engine", speechEngine.id).putString("baseStyle", baseStyle).apply()
     }
     var pendingEntry by remember { mutableStateOf<HistoryEntry?>(null) }
     val wavHistory = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/wav")) { uri ->
@@ -692,7 +757,7 @@ private fun PersonalTtsScreen(
                     Card(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(12.dp)) {
                             Text("Pilih suara", style = MaterialTheme.typography.titleMedium)
-                            SpeechEngine.values().forEach { option ->
+                            SpeechEngine.all(customVoices).forEach { option ->
                                 Row(
                                     Modifier.fillMaxWidth().selectable(selected = speechEngine == option, onClick = { speechEngine = option }),
                                     verticalAlignment = Alignment.CenterVertically
@@ -736,6 +801,13 @@ private fun PersonalTtsScreen(
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Switch(checked = perLine, onCheckedChange = { perLine = it })
                                         Text("  Satu file per baris naskah")
+                                    }
+                                    Text("Karakter dasar (seluruh naskah)", style = MaterialTheme.typography.titleMedium)
+                                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        (listOf("normal") + styleNames(styleText)).forEach { name ->
+                                            if (baseStyle == name) Button(onClick = { baseStyle = name }) { Text(name) }
+                                            else OutlinedButton(onClick = { baseStyle = name }) { Text(name) }
+                                        }
                                     }
                                     Text("Preset", style = MaterialTheme.typography.titleMedium)
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -862,6 +934,23 @@ private fun PersonalTtsScreen(
                         Button(onClick = { ninaModelPicker.launch(arrayOf("application/octet-stream", "application/onnx", "*/*")) }) { Text("Pasang model Nina (.onnx)") }
                     }
                 }
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Tambah model suara", style = MaterialTheme.typography.titleMedium)
+                        Text("Untuk model format ArboTTS/Piper (VITS) berfonem Indonesia. Pilih file .onnx, lalu file konfigurasinya (.json). Input model harus: input, input_lengths, scales.", style = MaterialTheme.typography.bodySmall)
+                        Button(onClick = { customOnnxPicker.launch(arrayOf("application/octet-stream", "application/onnx", "*/*")) }) { Text("Tambah Model Suara") }
+                        if (customVoiceStatus.isNotEmpty()) Text(customVoiceStatus, style = MaterialTheme.typography.bodySmall)
+                        customVoices.forEach { voice ->
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(voice.displayName)
+                                TextButton(onClick = {
+                                    if (speechEngine.persona == voice) speechEngine = SpeechEngine.SYSTEM
+                                    onDeleteCustomVoice(voice)
+                                }) { Text("Hapus") }
+                            }
+                        }
+                    }
+                }
                 } else {
                     Text("Kamus pelafalan", style = MaterialTheme.typography.titleLarge)
                     Text("Satu baris satu kata: kata=ucapan. Berlaku untuk Omar dan Nina.", style = MaterialTheme.typography.bodySmall)
@@ -880,8 +969,17 @@ private fun PersonalTtsScreen(
                         minLines = 10
                     )
                     OutlinedButton(onClick = { styleText = DEFAULT_STYLES; StyleStore.save(context, DEFAULT_STYLES) }) { Text("Kembalikan gaya bawaan") }
+                    Text("Naskah berlabel", style = MaterialTheme.typography.titleLarge)
+                    Text("Naskah dengan baris seperti \"VO01 — Curious, mysterious\" dibuat satu file per bagian. Kata arahan di baris itu dipetakan ke gaya di bawah.", style = MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(
+                        value = emotionText,
+                        onValueChange = { emotionText = it; StyleStore.saveEmotions(context, it) },
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 6
+                    )
+                    OutlinedButton(onClick = { emotionText = DEFAULT_EMOTIONS; StyleStore.saveEmotions(context, DEFAULT_EMOTIONS) }) { Text("Kembalikan peta emosi bawaan") }
                     Text("Ini efek buatan, bukan model yang dilatih untuk gaya itu. Tag yang tidak dikenal ikut dibacakan.", style = MaterialTheme.typography.bodySmall)
-                    Text("suaraKita 0.11.0", style = MaterialTheme.typography.bodySmall)
+                    Text("suaraKita 0.12.0", style = MaterialTheme.typography.bodySmall)
                 }
             }
         }
