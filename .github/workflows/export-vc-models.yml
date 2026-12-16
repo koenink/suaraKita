@@ -1,0 +1,58 @@
+name: Export voice cloning models
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Python packages
+        run: |
+          pip install numpy==1.26.4 scipy librosa==0.10.2.post1 soundfile onnx==1.16.2 onnxruntime==1.19.2
+          pip install torch==2.4.1 --index-url https://download.pytorch.org/whl/cpu
+      - name: Fetch ArboTTS source and OpenVoice V2 converter weights (MIT)
+        run: |
+          curl -fL -o arbo.zip https://github.com/ARBO-TEAM/arboTTS/archive/refs/tags/v2.4.0.zip
+          unzip -q arbo.zip && mv arboTTS-2.4.0 arbo
+          # Only the voice-conversion package is needed; skip the heavy package imports.
+          echo '__version__ = "2.4.0"' > arbo/arbotts/__init__.py
+          mkdir -p arbo/checkpoints_vc
+          base=https://huggingface.co/myshell-ai/OpenVoiceV2/resolve/main/converter
+          curl -fL -o arbo/checkpoints_vc/checkpoint.pth "$base/checkpoint.pth"
+          curl -fL -o arbo/checkpoints_vc/config.json "$base/config.json"
+          echo "9652c27e92b6b2a91632590ac9962ef7ae2b712e5c5b7f4c34ec55ee2b37ab9e  arbo/checkpoints_vc/checkpoint.pth" | sha256sum -c -
+          echo "9dfff60350b8c63f2c664efd92a61b2516efb22671466960f0e5dfebd881fa47  arbo/checkpoints_vc/config.json" | sha256sum -c -
+      - name: Export ONNX models
+        run: |
+          cd arbo
+          python tools/export_vc_onnx.py
+          python tools/quantize_vc.py
+          python ../tools/export_ref_enc.py .
+          ls -la checkpoints_vc
+      - name: Verify against PyTorch
+        run: python tools/verify_vc_onnx.py arbo vc_out
+      - name: Show report
+        if: always()
+        run: cat vc_out/vc_report.txt || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vc-models
+          path: |
+            arbo/checkpoints_vc/ref_enc.onnx
+            arbo/checkpoints_vc/converter_int8.onnx*
+            arbo/checkpoints_vc/config.json
+            vc_out/
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vc-models-fp32
+          path: arbo/checkpoints_vc/converter_fp32.onnx*
