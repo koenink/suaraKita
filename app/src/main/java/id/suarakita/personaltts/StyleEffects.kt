@@ -13,6 +13,7 @@ internal enum class Effect { NONE, WHISPER, SHOUT }
 /**
  * Omar/Nina have a single speaking style, so styles are approximated: model
  * settings (speed, variation) plus simple audio effects after synthesis.
+ * Styles are defined in text (see DEFAULT_STYLES) so they can be edited in the app.
  */
 internal class Style(
     val rate: Float = 1f,
@@ -20,31 +21,74 @@ internal class Style(
     val pitch: Float = 1f,
     val noise: Float? = null,
     val noiseW: Float? = null,
-    val effect: Effect = Effect.NONE
+    val effect: Effect = Effect.NONE,
+    val smooth: Int = 3,
+    val drive: Float = 1.8f
 )
 
-internal val STYLES = mapOf(
-    "normal" to Style(),
-    "pelan" to Style(rate = 0.8f, volume = 0.85f),
-    "cepat" to Style(rate = 1.25f),
-    "lembut" to Style(rate = 0.8f, volume = 0.5f, noise = 0.4f, noiseW = 0.5f),
-    "berbisik" to Style(rate = 0.85f, volume = 0.8f, noise = 0.4f, effect = Effect.WHISPER),
-    "teriak" to Style(rate = 1.1f, pitch = 1.12f, noise = 0.5f, effect = Effect.SHOUT)
-)
+internal const val DEFAULT_STYLES = """# Satu baris satu gaya. Tanda # = catatan.
+# nama: rate=1 volume=1 pitch=1 noise=0.667 noiseW=0.8 effect=none|whisper|shout smooth=3 drive=1.8
+# alias: nama2 = nama
+pelan: rate=0.8 volume=0.85
+cepat: rate=1.25
+lembut: rate=0.8 volume=0.5 noise=0.4 noiseW=0.5
+seram: rate=0.85 volume=0.8 noise=0.4 effect=whisper smooth=3
+berbisik: rate=0.85 volume=0.5 noise=0.4 effect=whisper smooth=8
+teriak: rate=1.1 pitch=1.12 noise=0.5 effect=shout drive=1.8
+asmr = lembut
+bisik = berbisik
+keras = teriak"""
 
-private val ALIASES = mapOf("asmr" to "lembut", "bisik" to "berbisik", "keras" to "teriak")
-private val TAG = Regex("\\[(/?)([A-Za-z]+)\\]")
+private val TAG = Regex("\\[(/?)([A-Za-z][A-Za-z0-9_-]*)\\]")
 
-private fun canonicalStyle(name: String): String? = name.lowercase().let { if (it in STYLES) it else ALIASES[it] }
+/** Parses the editable style text. "normal" always exists. Values are clamped to safe ranges. */
+internal fun parseStyles(text: String): Map<String, Style> {
+    val styles = linkedMapOf("normal" to Style())
+    val aliases = mutableMapOf<String, String>()
+    for (raw in text.lines()) {
+        val line = raw.substringBefore('#').trim()
+        if (line.isEmpty()) continue
+        if (':' in line) {
+            val name = line.substringBefore(':').trim().lowercase()
+            if (name.isEmpty() || name == "normal") continue
+            val args = line.substringAfter(':').trim().split(Regex("\\s+")).filter { '=' in it }
+                .associate { it.substringBefore('=').lowercase() to it.substringAfter('=') }
+            fun number(key: String) = args[key]?.replace(',', '.')?.toFloatOrNull()
+            styles[name] = Style(
+                rate = (number("rate") ?: 1f).coerceIn(0.4f, 2.5f),
+                volume = (number("volume") ?: 1f).coerceIn(0.05f, 1.5f),
+                pitch = (number("pitch") ?: 1f).coerceIn(0.7f, 1.5f),
+                noise = number("noise")?.coerceIn(0.05f, 1.2f),
+                noiseW = number("noisew")?.coerceIn(0.05f, 1.2f),
+                effect = when (args["effect"]?.lowercase()) { "whisper" -> Effect.WHISPER; "shout" -> Effect.SHOUT; else -> Effect.NONE },
+                smooth = (number("smooth") ?: 3f).toInt().coerceIn(1, 20),
+                drive = (number("drive") ?: 1.8f).coerceIn(0.5f, 6f)
+            )
+        } else if ('=' in line) {
+            aliases[line.substringBefore('=').trim().lowercase()] = line.substringAfter('=').trim().lowercase()
+        }
+    }
+    for ((alias, target) in aliases) styles[target]?.let { styles.putIfAbsent(alias, it) }
+    return styles
+}
 
-/** "[berbisik] halo [/berbisik] apa kabar" -> (berbisik, halo), (normal, apa kabar). Unknown tags stay as text. */
-internal fun parseStyled(input: String): List<Pair<String, String>> {
+/** Names of the styles that have their own definition line (no aliases), for the insert buttons. */
+internal fun styleNames(text: String): List<String> = text.lines()
+    .map { it.substringBefore('#') }
+    .filter { ':' in it }
+    .map { it.substringBefore(':').trim().lowercase() }
+    .filter { it.isNotEmpty() }
+    .distinct()
+
+/** "[seram] halo [/seram] apa kabar" -> (seram, halo), (normal, apa kabar). Unknown tags stay as text. */
+internal fun parseStyled(input: String, styles: Map<String, Style>): List<Pair<String, String>> {
     val result = mutableListOf<Pair<String, String>>()
     var style = "normal"
     var last = 0
     fun add(text: String) { if (text.any { it.isLetterOrDigit() }) result.add(style to text.trim()) }
     for (match in TAG.findAll(input)) {
-        val name = canonicalStyle(match.groupValues[2]) ?: continue
+        val name = match.groupValues[2].lowercase()
+        if (name !in styles) continue
         add(input.substring(last, match.range.first))
         style = if (match.groupValues[1] == "/" || name == "normal") "normal" else name
         last = match.range.last + 1
@@ -54,16 +98,16 @@ internal fun parseStyled(input: String): List<Pair<String, String>> {
 }
 
 /** For the Android system voice, which cannot do styles. */
-internal fun stripStyleTags(input: String): String =
-    TAG.replace(input) { if (canonicalStyle(it.groupValues[2]) != null) " " else it.value }
+internal fun stripStyleTags(input: String, styles: Map<String, Style>): String =
+    TAG.replace(input) { if (it.groupValues[2].lowercase() in styles) " " else it.value }
 
 private fun rms(x: FloatArray): Float = sqrt(x.fold(0.0) { acc, v -> acc + v * v } .toFloat() / max(1, x.size))
 
 internal fun applyStyle(samples: FloatArray, style: Style): FloatArray {
     var x = if (style.pitch != 1f) resample(samples, style.pitch) else samples
     x = when (style.effect) {
-        Effect.WHISPER -> whisper(x)
-        Effect.SHOUT -> shout(x)
+        Effect.WHISPER -> whisper(x, style.smooth)
+        Effect.SHOUT -> shout(x, style.drive)
         Effect.NONE -> x
     }
     for (i in x.indices) x[i] *= style.volume
@@ -84,12 +128,12 @@ internal fun resample(x: FloatArray, factor: Float): FloatArray {
 }
 
 /** Brighter, compressed and loud. */
-internal fun shout(x: FloatArray): FloatArray {
+internal fun shout(x: FloatArray, drive: Float = 1.8f): FloatArray {
     val y = FloatArray(x.size) { x[it] - 0.5f * (if (it > 0) x[it - 1] else 0f) }
     val peak = y.maxOfOrNull { abs(it) } ?: 0f
     if (peak == 0f) return y
-    val norm = tanh(1.8f)
-    for (i in y.indices) y[i] = tanh(1.8f * y[i] / peak) / norm * 0.95f
+    val norm = tanh(drive)
+    for (i in y.indices) y[i] = tanh(drive * y[i] / peak) / norm * 0.95f
     return y
 }
 
@@ -97,7 +141,7 @@ internal fun shout(x: FloatArray): FloatArray {
  * Keeps the spectral envelope (the vowels and consonants) of each frame but replaces
  * the phase with random noise, so there is no pitch: a whisper.
  */
-internal fun whisper(x: FloatArray): FloatArray {
+internal fun whisper(x: FloatArray, radius: Int = 3): FloatArray {
     if (x.isEmpty()) return x
     val n = 512
     val hop = 128
@@ -119,8 +163,8 @@ internal fun whisper(x: FloatArray): FloatArray {
         for (k in 0..half) mag[k] = sqrt(re[k] * re[k] + im[k] * im[k])
         for (k in 0..half) {
             var sum = 0f
-            val from = max(0, k - 3)
-            val to = minOf(half, k + 3)
+            val from = max(0, k - radius)
+            val to = minOf(half, k + radius)
             for (j in from..to) sum += mag[j]
             val smooth = sum / (to - from + 1)
             val phase = if (k == 0 || k == half) 0.0 else random.nextDouble() * 2 * PI

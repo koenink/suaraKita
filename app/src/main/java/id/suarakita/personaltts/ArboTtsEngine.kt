@@ -22,7 +22,8 @@ object ArboTtsEngine {
         onProgress: (Int, Int) -> Unit = { _, _ -> }
     ): File {
         val dictionary = parseDictionary(PronunciationStore.load(context))
-        val plan = parseStyled(text).flatMap { (styleName, segment) ->
+        val styles = parseStyles(StyleStore.load(context))
+        val plan = parseStyled(text, styles).flatMap { (styleName, segment) ->
             splitSentences(normalizeText(segment, dictionary))
                 .flatMap { splitTextForSpeech(it, 220) }
                 .map { styleName to it }
@@ -37,7 +38,7 @@ object ArboTtsEngine {
         plan.forEachIndexed { index, (styleName, chunk) ->
             if (shouldCancel()) throw CancellationException()
             onProgress(index + 1, plan.size)
-            val style = STYLES.getValue(styleName)
+            val style = styles.getValue(styleName)
             val tokenIds = EspeakNgFrontend.textToPhonemeIds(context, persona, chunk)
             // The pitch factor is compensated in length: resampling shortens by that factor.
             val audio = ArboOnnxSynthesizer.generate(

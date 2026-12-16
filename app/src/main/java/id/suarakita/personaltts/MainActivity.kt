@@ -633,6 +633,8 @@ private fun PersonalTtsScreen(
     var profileName by remember { mutableStateOf("Suara Saya") }
     var noise by remember { mutableFloatStateOf(prefs.getFloat("noise", 0.667f)) }
     var noiseW by remember { mutableFloatStateOf(prefs.getFloat("noiseW", 0.8f)) }
+    var styleText by remember { mutableStateOf(StyleStore.load(context)) }
+    val styleMap = remember(styleText) { parseStyles(styleText) }
     var dictionary by remember { mutableStateOf(PronunciationStore.load(context)) }
     var speechEngine by remember {
         mutableStateOf(SpeechEngine.values().firstOrNull { it.name == prefs.getString("engine", null) } ?: SpeechEngine.SYSTEM)
@@ -765,7 +767,7 @@ private fun PersonalTtsScreen(
                     if (speechEngine.persona != null) {
                         Text("Gaya bicara: sisipkan tag di naskah", style = MaterialTheme.typography.titleMedium)
                         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            STYLES.keys.forEach { name -> OutlinedButton(onClick = { text = "$text [$name] " }) { Text("[$name]") } }
+                            styleNames(styleText).forEach { name -> OutlinedButton(onClick = { text = "$text [$name] " }) { Text("[$name]") } }
                         }
                         Text("Tag berlaku sampai [normal] atau tag berikutnya.", style = MaterialTheme.typography.bodySmall)
                     }
@@ -867,9 +869,16 @@ private fun PersonalTtsScreen(
                         minLines = 8
                     )
                     Text("Gaya bicara (hanya Omar dan Nina)", style = MaterialTheme.typography.titleLarge)
-                    Text("[berbisik] atau [bisik]: bisikan tanpa nada\n[teriak] atau [keras]: lebih tinggi, keras, terang\n[lembut] atau [asmr]: pelan dan lembut\n[pelan], [cepat]: ubah kecepatan\n[normal] atau [/berbisik]: kembali biasa", style = MaterialTheme.typography.bodyMedium)
-                    Text("Ini efek buatan, bukan model yang dilatih untuk gaya itu, jadi hasilnya mendekati saja. Tag yang tidak dikenal ikut dibacakan.", style = MaterialTheme.typography.bodySmall)
-                    Text("suaraKita 0.10.0", style = MaterialTheme.typography.bodySmall)
+                    Text("Satu baris satu gaya, bisa diedit langsung tanpa build. Pakai di naskah dengan [nama], akhiri dengan [normal].", style = MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(
+                        value = styleText,
+                        onValueChange = { styleText = it; StyleStore.save(context, it) },
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 10
+                    )
+                    OutlinedButton(onClick = { styleText = DEFAULT_STYLES; StyleStore.save(context, DEFAULT_STYLES) }) { Text("Kembalikan gaya bawaan") }
+                    Text("Ini efek buatan, bukan model yang dilatih untuk gaya itu. Tag yang tidak dikenal ikut dibacakan.", style = MaterialTheme.typography.bodySmall)
+                    Text("suaraKita 0.11.0", style = MaterialTheme.typography.bodySmall)
                 }
             }
         }
@@ -884,7 +893,7 @@ private fun PersonalTtsScreen(
                     } else if (persona == null) {
                         Text(status, style = MaterialTheme.typography.bodySmall)
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Button(onClick = { onSpeak(stripStyleTags(text).trim(), rate, pitch) }, enabled = engineReady && text.isNotBlank()) { Text("Putar") }
+                            Button(onClick = { onSpeak(stripStyleTags(text, styleMap).trim(), rate, pitch) }, enabled = engineReady && text.isNotBlank()) { Text("Putar") }
                             OutlinedButton(onClick = onStop, enabled = engineReady) { Text("Hentikan") }
                         }
                     } else {

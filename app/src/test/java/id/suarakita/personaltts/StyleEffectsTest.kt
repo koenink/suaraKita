@@ -8,14 +8,16 @@ import kotlin.math.abs
 import kotlin.math.sin
 
 class StyleEffectsTest {
+    private val styles = parseStyles(DEFAULT_STYLES)
+
     @Test fun parsesTags() = assertEquals(
-        listOf("normal" to "Halo", "berbisik" to "ini rahasia", "normal" to "Sudah"),
-        parseStyled("Halo [bisik] ini rahasia [/berbisik] Sudah")
+        listOf("normal" to "Halo", "bisik" to "ini rahasia", "normal" to "Sudah"),
+        parseStyled("Halo [bisik] ini rahasia [/berbisik] Sudah", styles)
     )
 
-    @Test fun unknownTagStaysText() = assertEquals(listOf("normal" to "a [musik] b"), parseStyled("a [musik] b"))
+    @Test fun unknownTagStaysText() = assertEquals(listOf("normal" to "a [musik] b"), parseStyled("a [musik] b", styles))
 
-    @Test fun stripsKnownTagsOnly() = assertEquals("a   b [musik]", stripStyleTags("a [teriak] b [musik]").replace("  ", "  "))
+    @Test fun stripsKnownTagsOnly() = assertEquals("a   b [musik]", stripStyleTags("a [teriak] b [musik]", styles).replace("  ", "  "))
 
     @Test fun fftRoundTrip() {
         val re = FloatArray(64) { sin(2 * PI * 3 * it / 64).toFloat() }
@@ -33,6 +35,19 @@ class StyleEffectsTest {
         assertTrue(y.all { it.isFinite() && abs(it) <= 0.96f })
         assertTrue(y.any { abs(it) > 0.01f })
     }
+
+    @Test fun parsesStyleText() {
+        val parsed = parseStyles("# catatan\nseram: rate=0,9 effect=whisper smooth=99 volume=9\nhantu = seram")
+        assertEquals(0.9f, parsed.getValue("seram").rate, 1e-6f)
+        assertEquals(Effect.WHISPER, parsed.getValue("seram").effect)
+        assertEquals(20, parsed.getValue("seram").smooth)
+        assertEquals(1.5f, parsed.getValue("seram").volume, 1e-6f)
+        assertTrue(parsed.getValue("hantu") === parsed.getValue("seram"))
+    }
+
+    @Test fun styleNamesSkipAliases() = assertEquals(
+        listOf("pelan", "cepat", "lembut", "seram", "berbisik", "teriak"), styleNames(DEFAULT_STYLES)
+    )
 
     @Test fun resampleShortens() = assertEquals(500, resample(FloatArray(1000), 2f).size)
 }
