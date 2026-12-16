@@ -2,12 +2,13 @@ package id.suarakita.personaltts
 
 import android.content.Context
 import java.io.File
+import java.util.concurrent.CancellationException
 
 /** End-to-end offline text -> eSpeak IPA -> Arbo token IDs -> ONNX WAV facade. */
 object ArboTtsEngine {
     /**
-     * Run this method on Dispatchers.IO or another worker thread. The returned
-     * file is mono PCM16 WAV at the sample rate declared by the persona config.
+     * Run on a worker thread. Text may contain style tags such as [berbisik] or [teriak].
+     * Returns mono PCM16 WAV at the sample rate declared by the persona config.
      */
     fun synthesize(
         context: Context,
@@ -20,23 +21,41 @@ object ArboTtsEngine {
         shouldCancel: () -> Boolean = { false },
         onProgress: (Int, Int) -> Unit = { _, _ -> }
     ): File {
-        // Short chunks keep each ONNX run, and its memory use, small.
         val dictionary = parseDictionary(PronunciationStore.load(context))
-        val chunks = splitSentences(normalizeText(text, dictionary))
-            .flatMap { splitTextForSpeech(it, 220) }
-        require(chunks.isNotEmpty()) { "Naskah masih kosong." }
+        val plan = parseStyled(text).flatMap { (styleName, segment) ->
+            splitSentences(normalizeText(segment, dictionary))
+                .flatMap { splitTextForSpeech(it, 220) }
+                .map { styleName to it }
+        }
+        require(plan.isNotEmpty()) { "Naskah masih kosong." }
         val pauseSeconds = appSettings(context).getFloat("pause", 0.25f)
         val volume = appSettings(context).getFloat("volume", 1.0f)
         var sampleRate = 0
         val parts = ArrayList<FloatArray>()
-        chunks.forEachIndexed { index, chunk ->
-            if (shouldCancel()) throw java.util.concurrent.CancellationException()
-            onProgress(index + 1, chunks.size)
+        val cues = mutableListOf<Triple<Int, Int, String>>()
+        var cursor = 0
+        plan.forEachIndexed { index, (styleName, chunk) ->
+            if (shouldCancel()) throw CancellationException()
+            onProgress(index + 1, plan.size)
+            val style = STYLES.getValue(styleName)
             val tokenIds = EspeakNgFrontend.textToPhonemeIds(context, persona, chunk)
-            val audio = ArboOnnxSynthesizer.generate(context, persona, tokenIds, noiseScale, lengthScale, noiseW)
+            // The pitch factor is compensated in length: resampling shortens by that factor.
+            val audio = ArboOnnxSynthesizer.generate(
+                context, persona, tokenIds,
+                style.noise ?: noiseScale,
+                lengthScale / style.rate * style.pitch,
+                style.noiseW ?: noiseW
+            )
             sampleRate = audio.sampleRate
-            if (parts.isNotEmpty()) parts.add(FloatArray((sampleRate * pauseSeconds).toInt()))
-            parts.add(audio.samples)
+            if (parts.isNotEmpty()) {
+                val pause = FloatArray((sampleRate * pauseSeconds).toInt())
+                parts.add(pause)
+                cursor += pause.size
+            }
+            val styled = applyStyle(audio.samples, style)
+            cues.add(Triple(cursor, cursor + styled.size, chunk))
+            cursor += styled.size
+            parts.add(styled)
         }
         val samples = FloatArray(parts.sumOf { it.size })
         var offset = 0
@@ -44,9 +63,10 @@ object ArboTtsEngine {
             part.copyInto(samples, offset)
             offset += part.size
         }
-        if (shouldCancel()) throw java.util.concurrent.CancellationException()
+        if (shouldCancel()) throw CancellationException()
         for (i in samples.indices) samples[i] *= volume
         ArboOnnxSynthesizer.writePcm16Wav(destination, samples, sampleRate)
+        File(destination.parentFile, destination.nameWithoutExtension + ".srt").writeText(buildSrt(cues, sampleRate))
         return destination
     }
 

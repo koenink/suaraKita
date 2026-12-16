@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.verticalScroll
@@ -49,11 +50,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.TabRow
+import androidx.compose.material3.ScrollableTabRow
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.platform.LocalContext
+import android.content.Intent
+import androidx.core.content.FileProvider
 import androidx.core.content.ContextCompat
 import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
@@ -148,10 +152,12 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var neuralStatus by mutableStateOf("Belum ada audio neural.")
     private var neuralFile by mutableStateOf<File?>(null)
     private var neuralProgress by mutableStateOf(0f)
+    private val history = mutableStateListOf<HistoryEntry>()
     private val cancelNeural = java.util.concurrent.atomic.AtomicBoolean(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        history.addAll(HistoryStore.list(this))
         refreshPersonalVoices()
         refreshArboModels()
         tts = TextToSpeech(this, this)
@@ -173,10 +179,12 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                         neuralBusy = neuralBusy,
                         neuralStatus = neuralStatus,
                         neuralFile = neuralFile,
-                        onGenerateNeural = { persona, text, rate, noise, noiseW ->
-                            generateNeural(persona, text, rate, noise, noiseW)
+                        onGenerateNeural = { persona, text, rate, noise, noiseW, perLine ->
+                            generateNeural(persona, text, rate, noise, noiseW, perLine)
                         },
                         onPlayNeural = { playNeural() },
+                        history = history,
+                        onHistoryAction = { entry, action, uri -> historyAction(entry, action, uri) },
                         neuralProgress = neuralProgress,
                         onCancelNeural = {
                             cancelNeural.set(true)
@@ -400,7 +408,8 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         text: String,
         rate: Float,
         noise: Float,
-        noiseW: Float
+        noiseW: Float,
+        perLine: Boolean
     ) {
         if (neuralBusy) return
         stopPersonalPlayback()
@@ -409,41 +418,101 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
         neuralProgress = 0f
         cancelNeural.set(false)
         neuralStatus = "Membuat suara ${persona.displayName}…"
-        val previous = neuralFile
-        neuralFile = null
         val appContext = applicationContext
+        val items = if (perLine) text.lines().filter { line -> line.any { it.isLetterOrDigit() } } else listOf(text)
         Thread {
+            var saved = 0
+            var last: File? = null
             // runCatching also catches native load errors and OutOfMemoryError.
             val result = runCatching {
-                previous?.delete()
-                val output = File(appContext.cacheDir, "neural-${persona.key}-${System.currentTimeMillis()}.wav")
-                ArboTtsEngine.synthesize(
-                    appContext, persona, text, output,
-                    noiseScale = noise, lengthScale = 1f / rate, noiseW = noiseW,
-                    shouldCancel = { cancelNeural.get() },
-                    onProgress = { done, total ->
-                        runOnUiThread {
-                            neuralProgress = (done - 1f) / total
-                            if (!cancelNeural.get()) neuralStatus = "Memproses kalimat $done dari $total…"
+                items.forEachIndexed { index, item ->
+                    val id = System.currentTimeMillis() + index
+                    val output = HistoryStore.wavFile(appContext, id)
+                    ArboTtsEngine.synthesize(
+                        appContext, persona, item, output,
+                        noiseScale = noise, lengthScale = 1f / rate, noiseW = noiseW,
+                        shouldCancel = { cancelNeural.get() },
+                        onProgress = { done, total ->
+                            runOnUiThread {
+                                neuralProgress = (index + (done - 1f) / total) / items.size
+                                if (!cancelNeural.get()) neuralStatus = "File ${index + 1}/${items.size} · kalimat $done dari $total…"
+                            }
                         }
-                    }
-                )
+                    )
+                    val entry = HistoryEntry(id, System.currentTimeMillis(), persona.displayName, item.trim(), HistoryStore.durationSeconds(output))
+                    runOnUiThread { history.clear(); history.addAll(HistoryStore.add(appContext, entry)) }
+                    saved++
+                    last = output
+                }
             }
             runOnUiThread {
                 neuralBusy = false
+                neuralFile = last
                 result.onSuccess {
-                    neuralFile = it
-                    neuralStatus = "Audio ${persona.displayName} siap. Tekan Putar hasil atau Simpan WAV."
+                    neuralStatus = "$saved audio ${persona.displayName} siap dan tersimpan di tab Riwayat."
                 }.onFailure {
-                    neuralStatus = if (it is java.util.concurrent.CancellationException) "Dibatalkan."
-                    else "Gagal membuat suara: ${it.message ?: it.javaClass.simpleName}"
+                    val partial = if (saved > 0) " ($saved file sudah tersimpan)" else ""
+                    neuralStatus = if (it is java.util.concurrent.CancellationException) "Dibatalkan.$partial"
+                    else "Gagal membuat suara: ${it.message ?: it.javaClass.simpleName}$partial"
                 }
             }
         }.start()
     }
 
+    private fun historyAction(entry: HistoryEntry, action: String, uri: Uri?) {
+        val wav = HistoryStore.wavFile(this, entry.id)
+        when (action) {
+            "play" -> playFile(wav)
+            "delete" -> {
+                stopPersonalPlayback()
+                HistoryStore.delete(this, entry.id)
+                history.remove(entry)
+            }
+            "wav", "m4a", "srt" -> Thread {
+                val result = runCatching {
+                    val source = historyFile(entry, action)
+                    contentResolver.openOutputStream(uri!!, "w").use { output ->
+                        requireNotNull(output) { "Lokasi tujuan tidak dapat ditulis." }
+                        source.inputStream().use { it.copyTo(output) }
+                    }
+                }
+                runOnUiThread {
+                    neuralStatus = if (result.isSuccess) "${action.uppercase()} berhasil disimpan."
+                    else "Gagal menyimpan ${action.uppercase()}: ${result.exceptionOrNull()?.message}"
+                }
+            }.start()
+            "share-wav", "share-m4a" -> Thread {
+                val kind = action.removePrefix("share-")
+                val result = runCatching { historyFile(entry, kind) }
+                runOnUiThread {
+                    result.onSuccess { file ->
+                        val shared = FileProvider.getUriForFile(this, "$packageName.files", file)
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = if (kind == "m4a") "audio/mp4" else "audio/wav"
+                            putExtra(Intent.EXTRA_STREAM, shared)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        startActivity(Intent.createChooser(send, "Bagikan audio"))
+                    }.onFailure { neuralStatus = "Gagal menyiapkan file: ${it.message}" }
+                }
+            }.start()
+        }
+    }
+
+    /** The WAV and SRT already exist; M4A is encoded on demand. */
+    private fun historyFile(entry: HistoryEntry, kind: String): File = when (kind) {
+        "wav" -> HistoryStore.wavFile(this, entry.id)
+        "srt" -> HistoryStore.srtFile(this, entry.id)
+        else -> File(cacheDir, "export").apply { mkdirs() }.resolve("${entry.id}.m4a").also {
+            if (!it.exists()) AudioExport.wavToM4a(HistoryStore.wavFile(this, entry.id), it)
+        }
+    }
+
     private fun playNeural() {
-        val file = neuralFile ?: return
+        playFile(neuralFile ?: return)
+    }
+
+    private fun playFile(file: File) {
         stopPersonalPlayback()
         tts?.stop()
         try {
@@ -527,8 +596,10 @@ private fun PersonalTtsScreen(
     neuralBusy: Boolean,
     neuralStatus: String,
     neuralFile: File?,
-    onGenerateNeural: (ArboModelManager.Persona, String, Float, Float, Float) -> Unit,
+    onGenerateNeural: (ArboModelManager.Persona, String, Float, Float, Float, Boolean) -> Unit,
     onPlayNeural: () -> Unit,
+    history: List<HistoryEntry>,
+    onHistoryAction: (HistoryEntry, String, Uri?) -> Unit,
     neuralProgress: Float,
     onCancelNeural: () -> Unit,
     onExportNeural: (Uri) -> Unit,
@@ -571,8 +642,24 @@ private fun PersonalTtsScreen(
             .putFloat("pause", pause).putFloat("volume", volume).putFloat("noise", noise)
             .putFloat("noiseW", noiseW).putString("engine", speechEngine.name).apply()
     }
+    var pendingEntry by remember { mutableStateOf<HistoryEntry?>(null) }
+    val wavHistory = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/wav")) { uri ->
+        pendingEntry?.let { if (uri != null) onHistoryAction(it, "wav", uri) }
+    }
+    val m4aHistory = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/mp4")) { uri ->
+        pendingEntry?.let { if (uri != null) onHistoryAction(it, "m4a", uri) }
+    }
+    val srtHistory = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/x-subrip")) { uri ->
+        pendingEntry?.let { if (uri != null) onHistoryAction(it, "srt", uri) }
+    }
+    var perLine by remember { mutableStateOf(false) }
     val wavSaver = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/wav")) { uri ->
         if (uri != null) onExportNeural(uri)
+    }
+    val textPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) runCatching {
+            context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+        }.getOrNull()?.let { text = it.take(50_000) }
     }
     val omarModelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) onImportArboModel(uri, "omar") }
     val ninaModelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) onImportArboModel(uri, "nina") }
@@ -585,8 +672,8 @@ private fun PersonalTtsScreen(
 
     Column(Modifier.fillMaxSize().systemBarsPadding()) {
         Text("suaraKita", Modifier.padding(horizontal = 20.dp, vertical = 8.dp), style = MaterialTheme.typography.headlineMedium)
-        TabRow(selectedTabIndex = tab) {
-            listOf("Buat Suara", "Suara Pribadi", "Model").forEachIndexed { index, title ->
+        ScrollableTabRow(selectedTabIndex = tab, edgePadding = 0.dp) {
+            listOf("Buat Suara", "Riwayat", "Suara Pribadi", "Model", "Pengaturan").forEachIndexed { index, title ->
                 Tab(selected = tab == index, onClick = { tab = index }, text = { Text(title) })
             }
         }
@@ -598,6 +685,7 @@ private fun PersonalTtsScreen(
                 if (tab == 0) {
                     Text("SETELAN", style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.primary)
                     OutlinedTextField(value = text, onValueChange = { text = it }, modifier = Modifier.fillMaxWidth(), label = { Text("Naskah") }, minLines = 5)
+                    OutlinedButton(onClick = { textPicker.launch(arrayOf("text/plain")) }) { Text("Impor naskah .txt") }
                     Card(Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(12.dp)) {
                             Text("Pilih suara", style = MaterialTheme.typography.titleMedium)
@@ -642,6 +730,10 @@ private fun PersonalTtsScreen(
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 val neural = speechEngine.persona != null
                                 if (neural) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Switch(checked = perLine, onCheckedChange = { perLine = it })
+                                        Text("  Satu file per baris naskah")
+                                    }
                                     Text("Preset", style = MaterialTheme.typography.titleMedium)
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         PRESETS.forEach { preset ->
@@ -671,16 +763,40 @@ private fun PersonalTtsScreen(
                         }
                     }
                     if (speechEngine.persona != null) {
-                        OutlinedTextField(
-                            value = dictionary,
-                            onValueChange = { dictionary = it; PronunciationStore.save(context, it) },
-                            modifier = Modifier.fillMaxWidth(),
-                            label = { Text("Kamus pelafalan (kata=ucapan)") },
-                            minLines = 3,
-                            maxLines = 8
-                        )
+                        Text("Gaya bicara: sisipkan tag di naskah", style = MaterialTheme.typography.titleMedium)
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            STYLES.keys.forEach { name -> OutlinedButton(onClick = { text = "$text [$name] " }) { Text("[$name]") } }
+                        }
+                        Text("Tag berlaku sampai [normal] atau tag berikutnya.", style = MaterialTheme.typography.bodySmall)
                     }
                 } else if (tab == 1) {
+                    Text("Riwayat hasil", style = MaterialTheme.typography.titleLarge)
+                    if (history.isEmpty()) Text("Belum ada hasil. Suara Omar/Nina yang dibuat tersimpan di sini.")
+                    history.forEach { entry ->
+                        Card(Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(entry.text.replace("\n", " ").take(70), style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    "${entry.persona} · ${"%.1f".format(entry.seconds)} detik · " +
+                                        java.text.SimpleDateFormat("dd MMM HH:mm", Locale("id")).format(java.util.Date(entry.createdAt)),
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                val file = HistoryStore.wavFile(context, entry.id).absolutePath
+                                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    if (playingFile == file) OutlinedButton(onClick = onStopPersonalPlayback) { Text("Hentikan") }
+                                    else Button(onClick = { onHistoryAction(entry, "play", null) }) { Text("Putar") }
+                                    OutlinedButton(onClick = { pendingEntry = entry; wavHistory.launch("suarakita-${entry.id}.wav") }) { Text("WAV") }
+                                    OutlinedButton(onClick = { pendingEntry = entry; m4aHistory.launch("suarakita-${entry.id}.m4a") }) { Text("M4A") }
+                                    OutlinedButton(onClick = { pendingEntry = entry; srtHistory.launch("suarakita-${entry.id}.srt") }) { Text("SRT") }
+                                    OutlinedButton(onClick = { onHistoryAction(entry, "share-m4a", null) }) { Text("Bagikan M4A") }
+                                    OutlinedButton(onClick = { onHistoryAction(entry, "share-wav", null) }) { Text("Bagikan WAV") }
+                                    TextButton(onClick = { onHistoryAction(entry, "delete", null) }) { Text("Hapus") }
+                                }
+                            }
+                        }
+                    }
+                    Text(neuralStatus, style = MaterialTheme.typography.bodySmall)
+                } else if (tab == 2) {
                 Text("Suara Pribadi", style = MaterialTheme.typography.titleLarge)
                 Text("Kamu bisa merekam langsung atau mengimpor file WAV dari perangkat lain. Untuk hasil lebih bersih, rekam di ruangan tenang lalu impor WAV. Tombol persiapan menormalkan format menjadi WAV mono PCM 16-bit 22.05 kHz secara offline.", style = MaterialTheme.typography.bodyMedium)
                 Card(Modifier.fillMaxWidth()) {
@@ -724,7 +840,7 @@ private fun PersonalTtsScreen(
                     }
                 }
 
-                } else {
+                } else if (tab == 3) {
                 Text("Suara bawaan ArboTTS", style = MaterialTheme.typography.titleLarge)
                 Text("Pasang model Omar dan Nina secara terpisah. Konfigurasi fonem yang cocok sudah disertakan di aplikasi; kamu hanya perlu memilih file ONNX masing-masing.", style = MaterialTheme.typography.bodyMedium)
                 Card(Modifier.fillMaxWidth()) {
@@ -741,7 +857,19 @@ private fun PersonalTtsScreen(
                         Button(onClick = { ninaModelPicker.launch(arrayOf("application/octet-stream", "application/onnx", "*/*")) }) { Text("Pasang model Nina (.onnx)") }
                     }
                 }
-                    Text("suaraKita 0.8.0", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    Text("Kamus pelafalan", style = MaterialTheme.typography.titleLarge)
+                    Text("Satu baris satu kata: kata=ucapan. Berlaku untuk Omar dan Nina.", style = MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(
+                        value = dictionary,
+                        onValueChange = { dictionary = it; PronunciationStore.save(context, it) },
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 8
+                    )
+                    Text("Gaya bicara (hanya Omar dan Nina)", style = MaterialTheme.typography.titleLarge)
+                    Text("[berbisik] atau [bisik]: bisikan tanpa nada\n[teriak] atau [keras]: lebih tinggi, keras, terang\n[lembut] atau [asmr]: pelan dan lembut\n[pelan], [cepat]: ubah kecepatan\n[normal] atau [/berbisik]: kembali biasa", style = MaterialTheme.typography.bodyMedium)
+                    Text("Ini efek buatan, bukan model yang dilatih untuk gaya itu, jadi hasilnya mendekati saja. Tag yang tidak dikenal ikut dibacakan.", style = MaterialTheme.typography.bodySmall)
+                    Text("suaraKita 0.10.0", style = MaterialTheme.typography.bodySmall)
                 }
             }
         }
@@ -756,7 +884,7 @@ private fun PersonalTtsScreen(
                     } else if (persona == null) {
                         Text(status, style = MaterialTheme.typography.bodySmall)
                         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Button(onClick = { onSpeak(text.trim(), rate, pitch) }, enabled = engineReady && text.isNotBlank()) { Text("Putar") }
+                            Button(onClick = { onSpeak(stripStyleTags(text).trim(), rate, pitch) }, enabled = engineReady && text.isNotBlank()) { Text("Putar") }
                             OutlinedButton(onClick = onStop, enabled = engineReady) { Text("Hentikan") }
                         }
                     } else {
@@ -766,7 +894,7 @@ private fun PersonalTtsScreen(
                             OutlinedButton(onClick = onCancelNeural) { Text("Batal") }
                         } else {
                             Button(
-                                onClick = { onGenerateNeural(persona, text.trim(), rate, noise, noiseW) },
+                                onClick = { onGenerateNeural(persona, text.trim(), rate, noise, noiseW, perLine) },
                                 enabled = text.isNotBlank(),
                                 modifier = Modifier.fillMaxWidth()
                             ) { Text("Buat suara ${persona.displayName}") }
