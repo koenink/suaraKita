@@ -34,7 +34,6 @@ jobs:
         run: |
           cd arbo
           python tools/export_vc_onnx.py
-          python tools/quantize_vc.py
           python ../tools/export_ref_enc.py .
           ls -la checkpoints_vc
       - name: Verify against PyTorch
@@ -48,11 +47,6 @@ jobs:
           name: vc-models
           path: |
             arbo/checkpoints_vc/ref_enc.onnx
-            arbo/checkpoints_vc/converter_int8.onnx*
+            arbo/checkpoints_vc/converter_fp32.onnx*
             arbo/checkpoints_vc/config.json
             vc_out/
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: vc-models-fp32
-          path: arbo/checkpoints_vc/converter_fp32.onnx*

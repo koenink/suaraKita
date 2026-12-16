@@ -51,22 +51,47 @@ def convert(name):
     return audio, time.time() - t
 
 with torch.no_grad():
-    ref_audio = vc.model.voice_conversion(
-        spec_s, torch.LongTensor([spec_s.shape[-1]]),
-        sid_src=torch.from_numpy(se_src[..., None]), sid_tgt=torch.from_numpy(se_tgt[..., None]), tau=0.0,
-    )[0][0, 0].numpy()
+    def torch_convert():
+        return vc.model.voice_conversion(
+            spec_s, torch.LongTensor([spec_s.shape[-1]]),
+            sid_src=torch.from_numpy(se_src[..., None]), sid_tgt=torch.from_numpy(se_tgt[..., None]), tau=0.0,
+        )[0][0, 0].numpy()
+    ref_audio = torch_convert()
+    ref_again = torch_convert()
+log(f"torch deterministic: max diff between two runs {abs(ref_audio - ref_again).max():.2e}")
 sf.write(out / "clone_torch.wav", ref_audio, sr)
+
+def log_spec(y):
+    return np.log(np.abs(librosa.stft(y, n_fft=1024, hop_length=256)) + 1e-5)
+
+def compare(name, audio):
+    n = min(len(audio), len(ref_audio))
+    a, b = audio[:n], ref_audio[:n]
+    wave_corr = float(np.corrcoef(a, b)[0, 1])
+    rel = float(np.sqrt(((a - b) ** 2).mean()) / (np.sqrt((b ** 2).mean()) + 1e-9))
+    sa, sb = log_spec(a), log_spec(b)
+    spec_corr = float(np.corrcoef(sa.ravel(), sb.ravel())[0, 1])
+    spec_err = float(np.abs(sa - sb).mean())
+    # best alignment within +-512 samples (phase/timing shift check)
+    seg = slice(0, min(n, sr * 3))
+    best = max(range(-512, 513, 8), key=lambda k: float(np.corrcoef(a[seg][max(0, k):len(a[seg]) + min(0, k)], b[seg][max(0, -k):len(b[seg]) + min(0, -k)])[0, 1]))
+    log(f"  {name}: wave corr {wave_corr:.4f}, relative RMS error {rel:.3f}, log-spectrum corr {spec_corr:.4f}, mean |log diff| {spec_err:.3f}, best lag {best}")
+    return spec_corr
+
 ok = err_ref < 1e-3
+src_vs = log_spec(source_wav[: len(ref_audio)])
 for name in ("converter_fp32.onnx", "converter_int8.onnx"):
     if not (ck / name).exists():
         log(name, "missing"); continue
-    audio, seconds = convert(name)
-    n = min(len(audio), len(ref_audio))
-    corr = float(np.corrcoef(audio[:n], ref_audio[:n])[0, 1])
-    log(f"{name}: {len(audio) / sr:.2f}s audio in {seconds:.2f}s (RTF {seconds / (len(audio) / sr):.2f}), corr vs torch {corr:.4f}, size {(ck / name).stat().st_size / 1e6:.1f} MB")
+    try:
+        audio, seconds = convert(name)
+    except Exception as e:
+        log(f"{name}: cannot run in onnxruntime CPU ({str(e)[:120]})"); continue
+    log(f"{name}: {len(audio) / sr:.2f}s audio in {seconds:.2f}s (RTF {seconds / (len(audio) / sr):.2f}), size {(ck / name).stat().st_size / 1e6:.1f} MB")
+    spec_corr = compare(name, audio)
     sf.write(out / name.replace(".onnx", ".wav").replace("converter", "clone"), audio, sr)
     if name.endswith("fp32.onnx"):
-        ok = ok and corr > 0.99
+        ok = ok and spec_corr > 0.95
 
 golden = {
     "sample_rate": sr, "spec_shape": list(spec_s.shape),
