@@ -84,6 +84,41 @@ object ArboOnnxSynthesizer {
         return AudioChunk(samples, loadedModel.sampleRate)
     }
 
+    /** Paradee Nano: tokens from ParadeeFrontend, padded with 0 at both ends. Output is 24 kHz. */
+    @Synchronized
+    fun generateParadee(context: Context, tokenIds: IntArray, speed: Float): AudioChunk {
+        val modelFile = File(context.filesDir, "arbotts/paradee/model.onnx")
+        require(modelFile.exists() && modelFile.length() > 1024) { "Model Paradee belum terpasang." }
+        val loadedModel = loaded[modelFile.absolutePath] ?: run {
+            val options = OrtSession.SessionOptions().apply { setIntraOpNumThreads(2) }
+            val session = try { environment.createSession(modelFile.absolutePath, options) } finally { options.close() }
+            require(session.inputNames.containsAll(setOf("input_ids", "speed")) && session.outputNames.contains("waveform")) {
+                session.close()
+                "Struktur model Paradee tidak sesuai."
+            }
+            LoadedModel(session, 24000).also { loaded[modelFile.absolutePath] = it }
+        }
+        val ids = LongArray(tokenIds.size + 2)
+        for (i in tokenIds.indices) ids[i + 1] = tokenIds[i].toLong()
+        val idsTensor = OnnxTensor.createTensor(environment, arrayOf(ids))
+        val speedTensor = OnnxTensor.createTensor(environment, floatArrayOf(speed))
+        val result = try {
+            loadedModel.session.run(mapOf("input_ids" to idsTensor, "speed" to speedTensor))
+        } finally {
+            idsTensor.close()
+            speedTensor.close()
+        }
+        val samples = try {
+            val collected = ArrayList<Float>()
+            flattenFloats(result.get("waveform").orElseThrow { IllegalStateException("Output ONNX kosong.") }.value, collected)
+            collected.toFloatArray()
+        } finally {
+            result.close()
+        }
+        require(samples.isNotEmpty()) { "Model tidak menghasilkan sampel audio." }
+        return AudioChunk(samples, loadedModel.sampleRate)
+    }
+
     private fun flattenFloats(value: Any?, target: MutableList<Float>) {
         when (value) {
             null -> Unit

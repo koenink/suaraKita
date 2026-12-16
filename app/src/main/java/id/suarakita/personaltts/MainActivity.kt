@@ -130,9 +130,10 @@ private class SpeechEngine(val id: String, val label: String, val persona: ArboM
         val SYSTEM = SpeechEngine("SYSTEM", "Sistem Android", null)
         val OMAR = SpeechEngine("OMAR", "Omar · neural pria", ArboModelManager.Persona.OMAR)
         val NINA = SpeechEngine("NINA", "Nina · neural wanita", ArboModelManager.Persona.NINA)
+        val PARADEE = SpeechEngine("PARADEE", "Paradee Nano · neural 24 kHz", ArboModelManager.Persona.PARADEE)
         val CLONE = SpeechEngine("CLONE", "Suara rekaman (voice cloning)", null)
         fun all(custom: List<ArboModelManager.Persona>) =
-            listOf(SYSTEM, OMAR, NINA) + custom.map { SpeechEngine(it.key, "${it.displayName} · model tambahan", it) } + CLONE
+            listOf(SYSTEM, OMAR, NINA, PARADEE) + custom.map { SpeechEngine(it.key, "${it.displayName} · model tambahan", it) } + CLONE
     }
 }
 
@@ -145,6 +146,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private var selectedVoice by mutableStateOf<Voice?>(null)
     private var omarModelStatus by mutableStateOf("Belum dipasang. Impor file ONNX Omar.")
     private var ninaModelStatus by mutableStateOf("Belum dipasang. Impor file ONNX Nina.")
+    private var paradeeModelStatus by mutableStateOf("Belum dipasang. Impor file ONNX Paradee.")
 
     private val personalVoices = mutableStateListOf<VoiceProfile>()
     private val samplePreparationStatus = mutableStateMapOf<String, String>()
@@ -237,6 +239,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                         },
                         omarModelStatus = omarModelStatus,
                         ninaModelStatus = ninaModelStatus,
+                        paradeeModelStatus = paradeeModelStatus,
                         onImportArboModel = { uri, persona -> importArboModel(uri, persona) },
                         personalVoices = personalVoices.toList(),
                         isRecording = isRecording,
@@ -599,23 +602,31 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private fun refreshArboModels() {
         omarModelStatus = ArboModelManager.status(this, ArboModelManager.Persona.OMAR)
         ninaModelStatus = ArboModelManager.status(this, ArboModelManager.Persona.NINA)
+        paradeeModelStatus = ArboModelManager.status(this, ArboModelManager.Persona.PARADEE)
     }
 
     private fun importArboModel(uri: Uri, personaName: String) {
         val persona = when (personaName.lowercase(Locale.ROOT)) {
             "omar" -> ArboModelManager.Persona.OMAR
             "nina" -> ArboModelManager.Persona.NINA
+            "paradee" -> ArboModelManager.Persona.PARADEE
             else -> return
         }
-        if (persona == ArboModelManager.Persona.OMAR) omarModelStatus = "Menyalin dan memvalidasi model Omar…"
-        else ninaModelStatus = "Menyalin dan memvalidasi model Nina…"
+        fun show(text: String) {
+            when (persona) {
+                ArboModelManager.Persona.OMAR -> omarModelStatus = text
+                ArboModelManager.Persona.NINA -> ninaModelStatus = text
+                else -> paradeeModelStatus = text
+            }
+        }
+        show("Menyalin dan memvalidasi model ${persona.displayName}…")
         Thread {
-            val result = runCatching { ArboModelManager.install(this, persona, uri) }
+            val result = runCatching {
+                if (persona == ArboModelManager.Persona.PARADEE) ArboModelManager.installParadee(this, uri)
+                else ArboModelManager.install(this, persona, uri)
+            }
             runOnUiThread {
-                val message = result.getOrElse { error ->
-                    "Gagal memasang ${persona.displayName}: ${error.message ?: error.javaClass.simpleName}"
-                }
-                if (persona == ArboModelManager.Persona.OMAR) omarModelStatus = message else ninaModelStatus = message
+                show(result.getOrElse { error -> "Gagal memasang ${persona.displayName}: ${error.message ?: error.javaClass.simpleName}" })
             }
         }.start()
     }
@@ -657,6 +668,7 @@ private fun PersonalTtsScreen(
     onStop: () -> Unit,
     omarModelStatus: String,
     ninaModelStatus: String,
+    paradeeModelStatus: String,
     onImportArboModel: (Uri, String) -> Unit,
     personalVoices: List<VoiceProfile>,
     isRecording: Boolean,
@@ -730,6 +742,7 @@ private fun PersonalTtsScreen(
         }.getOrNull()?.let { text = it.take(50_000) }
     }
     val omarModelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) onImportArboModel(uri, "omar") }
+    val paradeeModelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) onImportArboModel(uri, "paradee") }
     val ninaModelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> if (uri != null) onImportArboModel(uri, "nina") }
     val microphonePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) onStartRecording(profileName)
@@ -797,6 +810,9 @@ private fun PersonalTtsScreen(
                         Card(Modifier.fillMaxWidth()) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 val neural = speechEngine.persona != null
+                                if (speechEngine.persona == ArboModelManager.Persona.PARADEE) {
+                                    Text("Paradee memakai kecepatan saja; variasi nada dan tempo tidak berpengaruh.", style = MaterialTheme.typography.bodySmall)
+                                }
                                 if (neural) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Switch(checked = perLine, onCheckedChange = { perLine = it })
@@ -936,6 +952,14 @@ private fun PersonalTtsScreen(
                 }
                 Card(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Paradee Nano · 24 kHz", style = MaterialTheme.typography.titleMedium)
+                        Text("Model kecil (sekitar 9 MB), satu suara. Kosakata dan frontend sudah ada di aplikasi; pilih file arbo_paradee_8m.onnx.", style = MaterialTheme.typography.bodySmall)
+                        Text(paradeeModelStatus, style = MaterialTheme.typography.bodySmall)
+                        Button(onClick = { paradeeModelPicker.launch(arrayOf("application/octet-stream", "application/onnx", "*/*")) }) { Text("Pasang model Paradee (.onnx)") }
+                    }
+                }
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("Tambah model suara", style = MaterialTheme.typography.titleMedium)
                         Text("Untuk model format ArboTTS/Piper (VITS) berfonem Indonesia. Pilih file .onnx, lalu file konfigurasinya (.json). Input model harus: input, input_lengths, scales.", style = MaterialTheme.typography.bodySmall)
                         Button(onClick = { customOnnxPicker.launch(arrayOf("application/octet-stream", "application/onnx", "*/*")) }) { Text("Tambah Model Suara") }
@@ -979,7 +1003,7 @@ private fun PersonalTtsScreen(
                     )
                     OutlinedButton(onClick = { emotionText = DEFAULT_EMOTIONS; StyleStore.saveEmotions(context, DEFAULT_EMOTIONS) }) { Text("Kembalikan peta emosi bawaan") }
                     Text("Ini efek buatan, bukan model yang dilatih untuk gaya itu. Tag yang tidak dikenal ikut dibacakan.", style = MaterialTheme.typography.bodySmall)
-                    Text("suaraKita 0.12.0", style = MaterialTheme.typography.bodySmall)
+                    Text("suaraKita 0.13.0", style = MaterialTheme.typography.bodySmall)
                 }
             }
         }

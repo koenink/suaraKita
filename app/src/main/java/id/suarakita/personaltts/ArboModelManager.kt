@@ -19,6 +19,7 @@ object ArboModelManager {
         companion object {
             val OMAR = Persona("omar", "Omar", "arbotts_v2_omar_fp32.onnx.json")
             val NINA = Persona("nina", "Nina", "arbotts_v2_nina_fp32.onnx.json")
+            val PARADEE = Persona("paradee", "Paradee", "paradee_vocab.json")
         }
     }
 
@@ -28,7 +29,7 @@ object ArboModelManager {
         val dir = directory(context, persona)
         val model = File(dir, "model.onnx")
         val config = File(dir, "config.json")
-        return if (model.exists() && model.length() > 1024 && config.exists()) {
+        return if (model.exists() && model.length() > 1024 && (config.exists() || persona == Persona.PARADEE)) {
             "Terpasang · ${(model.length() / 1024 / 1024).coerceAtLeast(1)} MB · konfigurasi tersedia. Pilih di halaman Buat Suara."
         } else "Belum dipasang. Impor file ONNX ${persona.displayName}."
     }
@@ -85,6 +86,40 @@ object ArboModelManager {
         if (finalModel.exists()) finalModel.delete()
         require(temporary.renameTo(finalModel)) { "Model tervalidasi tetapi gagal disimpan." }
         return "Berhasil dipasang dan divalidasi · ${persona.displayName} · ${finalModel.length() / 1024 / 1024} MB. Input: ${inputs.joinToString()}; output: ${outputs.joinToString()}."
+    }
+
+    /** Paradee Nano (24 kHz, one voice): inputs input_ids and speed; its vocabulary ships with the app. */
+    fun installParadee(context: Context, uri: Uri): String {
+        val name = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+            if (it.moveToFirst()) it.getString(0) else null
+        } ?: "model.onnx"
+        require(name.endsWith(".onnx", ignoreCase = true) && name.lowercase(Locale.ROOT).contains("paradee")) {
+            "Pilih file .onnx Paradee (namanya mengandung 'paradee', mis. arbo_paradee_8m.onnx)."
+        }
+        val dir = directory(context, Persona.PARADEE)
+        val part = File(dir, "model.onnx.part")
+        try {
+            context.contentResolver.openInputStream(uri).use { input ->
+                requireNotNull(input) { "File model tidak dapat dibaca." }
+                FileOutputStream(part).use { input.copyTo(it) }
+            }
+            require(part.length() > 1024 * 1024) { "Ukuran model hanya ${part.length() / 1024} KB." }
+            val options = OrtSession.SessionOptions()
+            val session = try { OrtEnvironment.getEnvironment().createSession(part.absolutePath, options) } finally { options.close() }
+            val inputs: Set<String>
+            val outputs: Set<String>
+            try { inputs = session.inputNames.toSet(); outputs = session.outputNames.toSet() } finally { session.close() }
+            require(inputs.containsAll(setOf("input_ids", "speed")) && outputs.contains("waveform")) {
+                "Graph tidak cocok. Input: ${inputs.joinToString()}; output: ${outputs.joinToString()}"
+            }
+            ArboOnnxSynthesizer.release()
+            File(dir, "model.onnx").delete()
+            require(part.renameTo(File(dir, "model.onnx"))) { "Gagal menyimpan model." }
+        } catch (e: Throwable) {
+            part.delete()
+            throw e
+        }
+        return "Berhasil dipasang dan divalidasi · Paradee · ${File(dir, "model.onnx").length() / 1024 / 1024} MB."
     }
 
     /**

@@ -45,14 +45,16 @@ object ArboTtsEngine {
             val tagStyle = styles.getValue(styleName)
             val style = if (base != null) combine(base, tagStyle) else tagStyle
             val pitch = style.pitch * userPitch
-            val tokenIds = EspeakNgFrontend.textToPhonemeIds(context, persona, chunk)
             // The pitch factor is compensated in length: resampling shortens by that factor.
-            val audio = ArboOnnxSynthesizer.generate(
-                context, persona, tokenIds,
-                style.noise ?: noiseScale,
-                lengthScale / style.rate * pitch,
-                style.noiseW ?: noiseW
-            )
+            val effectiveLength = lengthScale / style.rate * pitch
+            val audio = if (persona == ArboModelManager.Persona.PARADEE) {
+                val tokens = ParadeeFrontend.tokenIds(context, chunk)
+                require(tokens.isNotEmpty()) { "Teks tidak menghasilkan token yang dikenal Paradee." }
+                ArboOnnxSynthesizer.generateParadee(context, tokens, 1f / effectiveLength)
+            } else {
+                val tokenIds = EspeakNgFrontend.textToPhonemeIds(context, persona, chunk)
+                ArboOnnxSynthesizer.generate(context, persona, tokenIds, style.noise ?: noiseScale, effectiveLength, style.noiseW ?: noiseW)
+            }
             sampleRate = audio.sampleRate
             if (parts.isNotEmpty()) {
                 val pause = FloatArray((sampleRate * pauseSeconds).toInt())
