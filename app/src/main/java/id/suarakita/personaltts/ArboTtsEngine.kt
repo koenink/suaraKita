@@ -3,6 +3,7 @@ package id.suarakita.personaltts
 import android.content.Context
 import java.io.File
 import java.util.concurrent.CancellationException
+import kotlin.math.pow
 
 /** End-to-end offline text -> eSpeak IPA -> Arbo token IDs -> ONNX WAV facade. */
 object ArboTtsEngine {
@@ -31,6 +32,7 @@ object ArboTtsEngine {
         require(plan.isNotEmpty()) { "Naskah masih kosong." }
         val pauseSeconds = appSettings(context).getFloat("pause", 0.25f)
         val volume = appSettings(context).getFloat("volume", 1.0f)
+        val userPitch = 2f.pow(appSettings(context).getFloat("pitchSemi", 0f) / 12f)
         var sampleRate = 0
         val parts = ArrayList<FloatArray>()
         val cues = mutableListOf<Triple<Int, Int, String>>()
@@ -39,12 +41,13 @@ object ArboTtsEngine {
             if (shouldCancel()) throw CancellationException()
             onProgress(index + 1, plan.size)
             val style = styles.getValue(styleName)
+            val pitch = style.pitch * userPitch
             val tokenIds = EspeakNgFrontend.textToPhonemeIds(context, persona, chunk)
             // The pitch factor is compensated in length: resampling shortens by that factor.
             val audio = ArboOnnxSynthesizer.generate(
                 context, persona, tokenIds,
                 style.noise ?: noiseScale,
-                lengthScale / style.rate * style.pitch,
+                lengthScale / style.rate * pitch,
                 style.noiseW ?: noiseW
             )
             sampleRate = audio.sampleRate
@@ -53,7 +56,7 @@ object ArboTtsEngine {
                 parts.add(pause)
                 cursor += pause.size
             }
-            val styled = applyStyle(audio.samples, style)
+            val styled = applyStyle(audio.samples, style, pitch)
             cues.add(Triple(cursor, cursor + styled.size, chunk))
             cursor += styled.size
             parts.add(styled)

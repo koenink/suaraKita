@@ -103,8 +103,8 @@ internal fun stripStyleTags(input: String, styles: Map<String, Style>): String =
 
 private fun rms(x: FloatArray): Float = sqrt(x.fold(0.0) { acc, v -> acc + v * v } .toFloat() / max(1, x.size))
 
-internal fun applyStyle(samples: FloatArray, style: Style): FloatArray {
-    var x = if (style.pitch != 1f) resample(samples, style.pitch) else samples
+internal fun applyStyle(samples: FloatArray, style: Style, pitch: Float = style.pitch): FloatArray {
+    var x = if (pitch != 1f) resample(samples, pitch) else samples
     x = when (style.effect) {
         Effect.WHISPER -> whisper(x, style.smooth)
         Effect.SHOUT -> shout(x, style.drive)

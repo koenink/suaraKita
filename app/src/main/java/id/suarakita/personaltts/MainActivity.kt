@@ -626,6 +626,7 @@ private fun PersonalTtsScreen(
     var text by remember { mutableStateOf(prefs.getString("text", null) ?: "Halo! Ini adalah suara dari aplikasi suaraKita.") }
     var rate by remember { mutableFloatStateOf(prefs.getFloat("rate", 1.0f)) }
     var pitch by remember { mutableFloatStateOf(prefs.getFloat("pitch", 1.0f)) }
+    var pitchSemi by remember { mutableFloatStateOf(prefs.getFloat("pitchSemi", 0f)) }
     var pause by remember { mutableFloatStateOf(prefs.getFloat("pause", 0.25f)) }
     var volume by remember { mutableFloatStateOf(prefs.getFloat("volume", 1.0f)) }
     var tab by remember { mutableStateOf(0) }
@@ -639,10 +640,10 @@ private fun PersonalTtsScreen(
     var speechEngine by remember {
         mutableStateOf(SpeechEngine.values().firstOrNull { it.name == prefs.getString("engine", null) } ?: SpeechEngine.SYSTEM)
     }
-    LaunchedEffect(text, rate, pitch, pause, volume, noise, noiseW, speechEngine) {
+    LaunchedEffect(text, rate, pitch, pitchSemi, pause, volume, noise, noiseW, speechEngine) {
         prefs.edit().putString("text", text).putFloat("rate", rate).putFloat("pitch", pitch)
             .putFloat("pause", pause).putFloat("volume", volume).putFloat("noise", noise)
-            .putFloat("noiseW", noiseW).putString("engine", speechEngine.name).apply()
+            .putFloat("noiseW", noiseW).putFloat("pitchSemi", pitchSemi).putString("engine", speechEngine.name).apply()
     }
     var pendingEntry by remember { mutableStateOf<HistoryEntry?>(null) }
     val wavHistory = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/wav")) { uri ->
@@ -749,6 +750,8 @@ private fun PersonalTtsScreen(
                                 Text("Kecepatan: ${"%.2f".format(rate)}x")
                                 Slider(value = rate, onValueChange = { rate = it }, valueRange = 0.6f..1.4f)
                                 if (neural) {
+                                    Text("Nada: ${"%+.1f".format(pitchSemi)} semiton")
+                                    Slider(value = pitchSemi, onValueChange = { pitchSemi = it }, valueRange = -4f..4f)
                                     Text("Jeda antar kalimat: ${"%.2f".format(pause)} detik")
                                     Slider(value = pause, onValueChange = { pause = it }, valueRange = 0f..1.2f)
                                     Text("Volume: ${(volume * 100).toInt()}%")
